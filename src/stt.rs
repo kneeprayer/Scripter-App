@@ -15,17 +15,17 @@ use tokio::sync::Mutex;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::audio::{CaptureSession, TARGET_SAMPLE_RATE};
-use crate::prefs::Prefs;
-use crate::transcript::TranscriptWriter;
+use crate::prefs::{Prefs, VAD_THRESHOLD_DEFAULT};
+use crate::transcript::{RecordOptions, TranscriptWriter};
 use crate::translate::{
     list_models, pick_default_model, resolve_auto_target, shutdown_worker, translate_text, warm_up,
 };
 
 const BYTES_PER_SAMPLE: usize = 2;
-const VAD_RMS_THRESHOLD: f32 = 0.005;
+const VAD_MIN_VOICED_CHUNKS: usize = 2; // require >= 200ms voiced energy to ignore brief clicks/pops
 const PRE_ROLL_CHUNKS: usize = 3; // ~300ms
 const SILENCE_HANGOVER_MS: u64 = 600;
-const MIN_UTTERANCE_MS: u64 = 350;
+const MIN_UTTERANCE_MS: u64 = 450;
 const MAX_UTTERANCE_MS: u64 = 18_000;
 const INTERIM_INTERVAL_MS: u64 = 750;
 pub const PARAKEET_MODEL_ID: &str = "parakeet-tdt-0.6b-v2";
@@ -61,6 +61,40 @@ for raw in sys.stdin:
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True)
 "#;
+
+/// Loudness gates derived from the user's speech detection threshold. All of them move together,
+/// otherwise a lower threshold would still be overruled by the noise-floor or phantom-phrase gates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VadGates {
+    base_rms: f32,
+    noise_mult: f32,
+    peak_rms: f32,
+    peak_mult: f32,
+    /// Below this clip loudness, stock phrases Whisper invents on silence are dropped.
+    phantom_rms: f32,
+}
+
+impl VadGates {
+    fn new(vad_threshold: u8) -> Self {
+        let scale = f32::from(vad_threshold) / f32::from(VAD_THRESHOLD_DEFAULT);
+        Self {
+            base_rms: 0.014 * scale,
+            // Must stay above the ambient noise itself, or steady hum would count as speech
+            noise_mult: (3.0 * scale).max(1.5),
+            peak_rms: 0.018 * scale,
+            peak_mult: (3.5 * scale).max(1.75),
+            phantom_rms: 0.032 * scale,
+        }
+    }
+
+    fn is_voiced(&self, rms: f32, noise_floor: f32) -> bool {
+        rms >= (noise_floor * self.noise_mult).max(self.base_rms)
+    }
+
+    fn is_peak(&self, rms: f32, noise_floor: f32) -> bool {
+        rms >= (noise_floor * self.peak_mult).max(self.peak_rms)
+    }
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -133,9 +167,13 @@ struct SessionConfig {
     record_enabled: bool,
     record_translation: bool,
     record_dir: String,
+    record_prefix: String,
+    record_datetime_format: String,
+    record_file_format: String,
     audio_source: String,
     loopback_device: String,
     mic_name: String,
+    vad: VadGates,
 }
 
 impl From<&Prefs> for SessionConfig {
@@ -149,9 +187,13 @@ impl From<&Prefs> for SessionConfig {
             record_enabled: p.record_enabled,
             record_translation: p.record_translation,
             record_dir: p.record_dir.clone(),
+            record_prefix: p.record_prefix.clone(),
+            record_datetime_format: p.record_datetime_format.clone(),
+            record_file_format: p.record_file_format.clone(),
             audio_source: p.audio_source.clone(),
             loopback_device: p.loopback_device.clone(),
             mic_name: p.mic_name.clone(),
+            vad: VadGates::new(p.vad_threshold),
         }
     }
 }
@@ -242,6 +284,9 @@ async fn run_engine(
     let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::with_capacity(PRE_ROLL_CHUNKS + 1);
     let mut utterance: Vec<u8> = Vec::new();
     let mut in_speech = false;
+    let mut voiced_chunks: usize = 0;
+    let mut utt_peak_rms: f32 = 0.0;
+    let mut noise_floor: f32 = 0.006;
     let mut last_voice_at = Instant::now();
     let mut last_interim_at = Instant::now();
     let mut chunks: u64 = 0;
@@ -287,6 +332,9 @@ async fn run_engine(
                                 pre_roll.clear();
                                 utterance.clear();
                                 in_speech = false;
+                                voiced_chunks = 0;
+                                utt_peak_rms = 0.0;
+                                noise_floor = 0.006;
                                 let _ = event_tx.send(EngineEvent::RunningChanged(true));
                             }
                             Err(err) => {
@@ -315,6 +363,8 @@ async fn run_engine(
                             }
                         }
                         in_speech = false;
+                        voiced_chunks = 0;
+                        utt_peak_rms = 0.0;
                         pre_roll.clear();
                         utterance.clear();
                         capture.take();
@@ -347,7 +397,10 @@ async fn run_engine(
                             || next.mic_name != cfg.mic_name;
                         let llm_changed = !next.llm_model.is_empty() && next.llm_model != cfg.llm_model;
                         let rec_reset = (cfg.record_enabled && !next.record_enabled)
-                            || next.record_dir != cfg.record_dir;
+                            || next.record_dir != cfg.record_dir
+                            || next.record_prefix != cfg.record_prefix
+                            || next.record_datetime_format != cfg.record_datetime_format
+                            || next.record_file_format != cfg.record_file_format;
 
                         if rec_reset {
                             writer.lock().await.reset();
@@ -414,19 +467,29 @@ async fn run_engine(
                         let _ = event_tx.send(EngineEvent::Level { rms, speaking: in_speech });
                     }
 
-                    if rms >= VAD_RMS_THRESHOLD {
+                    if cfg.vad.is_voiced(rms, noise_floor) {
                         if !in_speech {
                             in_speech = true;
+                            voiced_chunks = 0;
+                            utt_peak_rms = rms;
                             last_interim_at = now;
                             for prev in pre_roll.drain(..) {
                                 utterance.extend_from_slice(&prev);
                             }
+                        }
+                        voiced_chunks += 1;
+                        if rms > utt_peak_rms {
+                            utt_peak_rms = rms;
                         }
                         last_voice_at = now;
                         utterance.extend_from_slice(&bytes);
                     } else if in_speech {
                         utterance.extend_from_slice(&bytes);
                     } else {
+                        // Track ambient noise floor continuously during silence so steady mic/fan hum never triggers VAD
+                        if rms < noise_floor * 2.5 {
+                            noise_floor = (noise_floor * 0.94 + rms * 0.06).clamp(0.003, 0.035);
+                        }
                         if pre_roll.len() >= PRE_ROLL_CHUNKS {
                             pre_roll.pop_front();
                         }
@@ -436,11 +499,16 @@ async fn run_engine(
                     if in_speech {
                         let utt_ms = pcm_duration_ms(utterance.len());
                         let silence_ms = now.duration_since(last_voice_at).as_millis() as u64;
+                        let peak_ok = cfg.vad.is_peak(utt_peak_rms, noise_floor);
 
                         if silence_ms >= SILENCE_HANGOVER_MS || utt_ms >= MAX_UTTERANCE_MS {
                             in_speech = false;
+                            let had_enough_voice = voiced_chunks >= VAD_MIN_VOICED_CHUNKS && peak_ok;
+                            voiced_chunks = 0;
+                            utt_peak_rms = 0.0;
                             let pcm = std::mem::take(&mut utterance);
-                            if pcm_duration_ms(pcm.len()) >= MIN_UTTERANCE_MS
+                            if had_enough_voice
+                                && pcm_duration_ms(pcm.len()) >= MIN_UTTERANCE_MS
                                 && let Some(b) = backend.clone()
                             {
                                 seq += 1;
@@ -455,7 +523,9 @@ async fn run_engine(
                                     None,
                                 );
                             }
-                        } else if now.duration_since(last_interim_at).as_millis() as u64
+                        } else if voiced_chunks >= VAD_MIN_VOICED_CHUNKS
+                            && peak_ok
+                            && now.duration_since(last_interim_at).as_millis() as u64
                             >= INTERIM_INTERVAL_MS
                             && utt_ms >= MIN_UTTERANCE_MS
                             && !interim_busy.swap(true, Ordering::SeqCst)
@@ -492,7 +562,7 @@ fn spawn_stt_and_translate(
     busy_guard: Option<Arc<AtomicBool>>,
 ) {
     tokio::spawn(async move {
-        match transcribe(&backend, &pcm, &cfg.stt_lang).await {
+        match transcribe(&backend, &pcm, &cfg.stt_lang, cfg.vad.phantom_rms).await {
             Ok(src) if !src.is_empty() => {
                 let effective_target = if cfg.target_lang == "auto" {
                     resolve_auto_target(&cfg.stt_lang, &src)
@@ -529,6 +599,14 @@ fn spawn_stt_and_translate(
                             translated = Some(dst);
                         }
                         Err(err) => {
+                            // Settle the pending subtitle, or the final source text is never committed.
+                            let _ = event_tx.send(EngineEvent::Subtitle {
+                                seq,
+                                is_final,
+                                src: src.clone(),
+                                dst: Some(String::new()),
+                                dst_pending: false,
+                            });
                             let _ = event_tx.send(EngineEvent::Notice(err));
                         }
                     }
@@ -536,16 +614,18 @@ fn spawn_stt_and_translate(
 
                 if is_final && cfg.record_enabled {
                     let mut w = writer.lock().await;
-                    match w
-                        .append(
-                            &cfg.record_dir,
-                            &cfg.stt_lang,
-                            cfg.record_translation,
-                            &src,
-                            translated.as_deref(),
-                        )
-                        .await
-                    {
+                    let opts = RecordOptions {
+                        kind_title: "Scripter 녹취록",
+                        lang_label: "음성인식 언어",
+                        lang_value: &cfg.stt_lang,
+                        dir: &cfg.record_dir,
+                        prefix: &cfg.record_prefix,
+                        datetime_format: &cfg.record_datetime_format,
+                        file_format: &cfg.record_file_format,
+                        include_secondary: cfg.record_translation,
+                        primary_is_translation: false,
+                    };
+                    match w.append(&opts, &src, translated.as_deref()).await {
                         Ok(path) => {
                             let _ = event_tx
                                 .send(EngineEvent::RecordFile(path.to_string_lossy().into_owned()));
@@ -787,7 +867,20 @@ async fn ensure_parakeet_pipe() -> Result<(), String> {
     Ok(())
 }
 
-async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<String, String> {
+struct RemoveOnDrop<'a>(&'a std::path::Path);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+async fn transcribe(
+    backend: &SttBackend,
+    pcm: &[u8],
+    lang: &str,
+    phantom_rms: f32,
+) -> Result<String, String> {
     match backend {
         SttBackend::Whisper(ctx) => {
             let ctx = Arc::clone(ctx);
@@ -808,6 +901,11 @@ async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<Stri
                 params.set_translate(false);
                 params.set_temperature(0.0);
                 params.set_no_context(true);
+                params.set_suppress_blank(true);
+                params.set_suppress_nst(true);
+                params.set_no_speech_thold(0.6);
+                params.set_logprob_thold(-1.0);
+                params.set_entropy_thold(2.4);
                 params.set_print_special(false);
                 params.set_print_progress(false);
                 params.set_print_realtime(false);
@@ -822,13 +920,29 @@ async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<Stri
                     .full(params, &samples)
                     .map_err(|e| format!("Whisper 추론 실패: {e}"))?;
 
+                let clip_rms = samples_rms(&samples);
                 let mut text = String::new();
                 for seg in state.as_iter() {
+                    let no_speech = seg.no_speech_probability();
+                    if no_speech >= 0.45 {
+                        continue;
+                    }
                     if let Ok(s) = seg.to_str() {
-                        text.push_str(s);
+                        let s_trim = s.trim();
+                        if is_whisper_hallucination(s_trim)
+                            && (no_speech >= 0.15 || clip_rms < phantom_rms)
+                        {
+                            continue;
+                        }
+                        if !s_trim.is_empty() {
+                            if !text.is_empty() {
+                                text.push(' ');
+                            }
+                            text.push_str(s_trim);
+                        }
                     }
                 }
-                Ok(clean_transcript(&text))
+                Ok(clean_transcript(&text, clip_rms < phantom_rms))
             })
             .await
             .map_err(|e| format!("Whisper 태스크 오류: {e}"))?
@@ -841,11 +955,12 @@ async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<Stri
                 std::process::id(),
                 seq
             ));
+            ensure_parakeet_pipe().await?;
+            // Recorded speech must not outlive this call, whichever way it returns.
+            let _cleanup = RemoveOnDrop(&tmp_path);
             tokio::fs::write(&tmp_path, wav)
                 .await
                 .map_err(|e| format!("임시 WAV 쓰기 실패: {e}"))?;
-
-            ensure_parakeet_pipe().await?;
             let res = {
                 let mut guard = PARAKEET_PIPE.lock().await;
                 let pipe = guard
@@ -869,35 +984,122 @@ async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<Stri
                             *guard = None;
                             Err(format!("Parakeet 응답 실패: {e}"))
                         }
-                        Ok(_) => {
-                            let parsed: PipeResp = serde_json::from_str(&line)
-                                .map_err(|e| format!("Parakeet 응답 파싱 실패: {e}"))?;
-                            if let Some(err) = parsed.error {
-                                Err(format!("Parakeet 오류: {err}"))
-                            } else {
-                                Ok(clean_transcript(&parsed.text.unwrap_or_default()))
+                        Ok(_) => match serde_json::from_str::<PipeResp>(&line) {
+                            Err(e) => {
+                                // Out of sync: a reused pipe would answer every request one line late.
+                                *guard = None;
+                                Err(format!("Parakeet 응답 파싱 실패: {e}"))
                             }
-                        }
+                            Ok(PipeResp { error: Some(err), .. }) => {
+                                Err(format!("Parakeet 오류: {err}"))
+                            }
+                            Ok(PipeResp { text, .. }) => {
+                                Ok(clean_transcript(
+                                    &text.unwrap_or_default(),
+                                    pcm_rms(pcm) < phantom_rms,
+                                ))
+                            }
+                        },
                     }
                 }
             };
-            let _ = tokio::fs::remove_file(&tmp_path).await;
             res
         }
     }
 }
 
-fn clean_transcript(raw: &str) -> String {
+fn normalize_hallucination_key(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | '。' | '！' | '？' | '…' | '"' | '\'')
+        })
+        .to_ascii_lowercase()
+}
+
+/// Detects classic Whisper non-speech / silence phantom hallucinations
+/// (e.g. "Thank you.", "Okay.", "Yeah.", "MBC 뉴스").
+fn is_whisper_hallucination(text: &str) -> bool {
+    let norm = normalize_hallucination_key(text);
+    matches!(
+        norm.as_str(),
+        "thank you"
+            | "thank you very much"
+            | "thank you so much"
+            | "thanks"
+            | "thanks for watching"
+            | "thank you for watching"
+            | "thanks for listening"
+            | "thank you for listening"
+            | "please subscribe"
+            | "subscribe"
+            | "okay"
+            | "ok"
+            | "o.k"
+            | "okay okay"
+            | "yeah"
+            | "yes"
+            | "yep"
+            | "uh"
+            | "um"
+            | "hmm"
+            | "hm"
+            | "huh"
+            | "ah"
+            | "oh"
+            | "so"
+            | "right"
+            | "well"
+            | "bye"
+            | "bye-bye"
+            | "bye bye"
+            | "you"
+            | "mbc 뉴스 이덕영입니다"
+            | "구독과 좋아요 부탁드립니다"
+            | "시청해 주셔서 감사합니다"
+            | "시청해주셔서 감사합니다"
+            | "감사합니다"
+            | "고맙습니다"
+            | "네"
+            | "응"
+            | "어"
+            | "아"
+            | "음"
+            | "ご視聴ありがとうございました"
+            | "ありがとうございました"
+            | "チャンネル登録よろしくお願いします"
+            | "字幕制作"
+            | "はい"
+            | "うん"
+            | "ええ"
+            | "あ"
+            | "えっと"
+    )
+}
+
+fn clean_transcript(raw: &str, quiet_clip: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed == "[BLANK_AUDIO]"
         || trimmed == "(자막)"
         || trimmed.starts_with("AlignedResult(")
         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('(') && trimmed.ends_with(')'))
+        || trimmed.chars().all(|c| !c.is_alphanumeric())
     {
         return String::new();
     }
+    if quiet_clip && is_whisper_hallucination(trimmed) {
+        return String::new();
+    }
     trimmed.to_owned()
+}
+
+fn samples_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
 fn encode_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
@@ -939,5 +1141,34 @@ fn pcm_rms(bytes: &[u8]) -> f32 {
         0.0
     } else {
         (sum_sq / count as f64).sqrt() as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefs::{VAD_THRESHOLD_MAX, VAD_THRESHOLD_MIN};
+
+    #[test]
+    fn default_threshold_keeps_the_tuned_gates() {
+        let g = VadGates::new(VAD_THRESHOLD_DEFAULT);
+        assert_eq!(
+            g,
+            VadGates { base_rms: 0.014, noise_mult: 3.0, peak_rms: 0.018, peak_mult: 3.5, phantom_rms: 0.032 }
+        );
+    }
+
+    #[test]
+    fn threshold_moves_every_gate_but_never_below_the_noise() {
+        let (quiet_room, speech) = (0.003, 0.010);
+        let low = VadGates::new(VAD_THRESHOLD_MIN);
+        let default = VadGates::new(VAD_THRESHOLD_DEFAULT);
+        let high = VadGates::new(VAD_THRESHOLD_MAX);
+        assert!(low.is_voiced(speech, quiet_room) && low.is_peak(speech, quiet_room));
+        assert!(!default.is_voiced(speech, quiet_room));
+        assert!(default.is_voiced(0.03, quiet_room) && !high.is_voiced(0.03, quiet_room));
+        for noise in [0.003, 0.01, 0.035] {
+            assert!(!low.is_voiced(noise, noise));
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Native macOS AppKit transparent subtitle overlay & interactive box editor.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -15,6 +16,7 @@ use objc2_foundation::NSObjectProtocol;
 use crate::app_state::AppAction;
 use crate::i18n::{UiLang, position_preset_label, tr};
 use crate::macos_helpers::{make_attributed_string, ns_color_hex, ns_font, ns_font_bold};
+use crate::ocr_windows::{HoverEditBadge, draw_corner_brackets};
 use crate::prefs::{BoxRectPct, CaptionBoxes, Prefs};
 
 const NORMAL_WINDOW_W: f64 = 1650.0;
@@ -62,8 +64,8 @@ struct OverlayViewState {
     toast: Option<String>,
     drag: Option<(DragTarget, CGPoint, BoxRectPct)>,
     edit_buttons: Vec<EditButtonRect>,
-    on_action: Option<Box<dyn Fn(AppAction)>>,
-    on_boxes_changed: Option<Box<dyn Fn(CaptionBoxes)>>,
+    on_action: Option<Rc<dyn Fn(AppAction)>>,
+    on_boxes_changed: Option<Rc<dyn Fn(CaptionBoxes)>>,
 }
 
 pub struct OverlayViewIvars {
@@ -165,6 +167,23 @@ define_class!(
                         ns_color_hex("#eab308", 0.95),
                     );
                 }
+
+                // Optional subtle corner-bracket borders around speech/translation caption boxes (off by default)
+                if !st.editing
+                    && st.prefs.caption_border_enabled
+                    && st.prefs.caption_border_opacity > 0
+                {
+                    let b_alpha = (f64::from(st.prefs.caption_border_opacity) / 100.0).clamp(0.0, 1.0);
+                    let b_hex = if st.prefs.caption_border_color.trim().is_empty() {
+                        "#38bdf8"
+                    } else {
+                        st.prefs.caption_border_color.as_str()
+                    };
+                    draw_corner_brackets(src_rect, ns_color_hex(b_hex, b_alpha));
+                    if st.prefs.translate_enabled {
+                        draw_corner_brackets(dst_rect, ns_color_hex(b_hex, b_alpha));
+                    }
+                }
             }
 
             // 3. Edit toolbar banner at top-center
@@ -213,13 +232,16 @@ define_class!(
                             }
                         };
                         st.drag = Some((t, pt, start_box));
+                    } else {
+                        // Clicking outside both subtitle boxes & toolbar finishes editing
+                        clicked_action = Some(AppAction::ExitEditLayout);
                     }
                 }
             }
 
             if let Some(action) = clicked_action {
-                let cb_opt = self.ivars().inner.borrow();
-                if let Some(ref cb) = cb_opt.on_action {
+                let cb = self.ivars().inner.borrow().on_action.clone();
+                if let Some(cb) = cb {
                     cb(action);
                 }
             }
@@ -255,8 +277,8 @@ define_class!(
 
             self.setNeedsDisplay(true);
             if let Some(boxes) = updated_boxes {
-                let st = self.ivars().inner.borrow();
-                if let Some(ref cb) = st.on_boxes_changed {
+                let cb = self.ivars().inner.borrow().on_boxes_changed.clone();
+                if let Some(cb) = cb {
                     cb(boxes);
                 }
             }
@@ -271,12 +293,16 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             // Esc (keyCode 53) exits edit mode
             if event.keyCode() == 53 {
-                let editing = self.ivars().inner.borrow().editing;
-                if editing {
+                let cb = {
                     let st = self.ivars().inner.borrow();
-                    if let Some(ref cb) = st.on_action {
-                        cb(AppAction::ExitEditLayout);
+                    if st.editing {
+                        st.on_action.clone()
+                    } else {
+                        None
                     }
+                };
+                if let Some(cb) = cb {
+                    cb(AppAction::ExitEditLayout);
                 }
             }
         }
@@ -289,16 +315,6 @@ impl OverlayView {
             inner: RefCell::new(OverlayViewState::default()),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
-    }
-
-    pub fn set_callbacks(
-        &self,
-        on_action: impl Fn(AppAction) + 'static,
-        on_boxes_changed: impl Fn(CaptionBoxes) + 'static,
-    ) {
-        let mut st = self.ivars().inner.borrow_mut();
-        st.on_action = Some(Box::new(on_action));
-        st.on_boxes_changed = Some(Box::new(on_boxes_changed));
     }
 
     pub fn update(
@@ -337,6 +353,8 @@ impl OverlayView {
 pub struct OverlayWindow {
     pub window: Retained<NSWindow>,
     pub view: Retained<OverlayView>,
+    src_edit_badge: HoverEditBadge,
+    dst_edit_badge: HoverEditBadge,
     saved_normal_frame: RefCell<Option<CGRect>>,
 }
 
@@ -380,14 +398,56 @@ impl OverlayWindow {
         let view = OverlayView::new(mtm, content_bounds);
         window.setContentView(Some(&view));
 
+        let src_edit_badge = HoverEditBadge::new(mtm, "#38bdf8", AppAction::ToggleEditLayout);
+        let dst_edit_badge = HoverEditBadge::new(mtm, "#facc15", AppAction::ToggleEditLayout);
+
         let this = Self {
             window,
             view,
+            src_edit_badge,
+            dst_edit_badge,
             saved_normal_frame: RefCell::new(None),
         };
         this.apply_window_mode(prefs, false, screen_frame);
         this.window.orderFrontRegardless();
         this
+    }
+
+    pub fn set_callbacks(
+        &self,
+        on_action: impl Fn(AppAction) + 'static,
+        on_boxes_changed: impl Fn(CaptionBoxes) + 'static,
+    ) {
+        let action_rc: Rc<dyn Fn(AppAction)> = Rc::new(on_action);
+        {
+            let mut st = self.view.ivars().inner.borrow_mut();
+            st.on_action = Some(Rc::clone(&action_rc));
+            st.on_boxes_changed = Some(Rc::new(on_boxes_changed));
+        }
+        self.src_edit_badge.set_on_action(Rc::clone(&action_rc));
+        self.dst_edit_badge.set_on_action(action_rc);
+    }
+
+    /// Shows the top-right `✎` edit icon ONLY while hovering the upper-right corner of
+    /// either the speech caption box (`boxes.src`) or the translation caption box (`boxes.dst`).
+    pub fn update_hover(&self, prefs: &Prefs, suppressed: bool, screen_frame: CGRect) {
+        if suppressed || prefs.hide_subtitles {
+            self.src_edit_badge.hide();
+            self.dst_edit_badge.hide();
+            return;
+        }
+        let target_frame = if prefs.floating {
+            screen_frame
+        } else {
+            self.window.frame()
+        };
+        self.src_edit_badge
+            .update_corner_hover(true, prefs.boxes.src, target_frame);
+        self.dst_edit_badge.update_corner_hover(
+            prefs.translate_enabled,
+            prefs.boxes.dst,
+            target_frame,
+        );
     }
 
     pub fn apply_window_mode(&self, prefs: &Prefs, editing: bool, screen_frame: CGRect) {

@@ -345,6 +345,23 @@ unsafe extern "C" fn tap_io_proc(
     0
 }
 
+/// One-shot probe that touches macOS CoreAudio Process Tap (`kTCCServiceAudioCapture`) and
+/// immediately releases it without keeping audio capture or STT running.
+/// - If System Audio Recording is already authorized: completes silently in ~15ms (no dialog).
+/// - If not yet authorized: triggers macOS's one-time System Audio Recording consent dialog
+///   immediately (e.g. on app startup or from the Permissions Guide) instead of waiting until
+///   the user manually enables Speech Recognition.
+pub fn probe_system_audio_capture() -> bool {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    match ProcessTapCapture::start(None, tx) {
+        Ok(cap) => {
+            drop(cap);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub struct ProcessTapCapture {
     tap_id: AudioObjectID,
     agg_device_id: AudioObjectID,

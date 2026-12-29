@@ -115,6 +115,7 @@ pub fn position_preset_label(lang: UiLang, key: &str) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn position_preset_menu_label(lang: UiLang, key: &str) -> &'static str {
     match key {
         "top" => tr(lang, "위 (상단 20%)", "上 (上部20%)", "Top (Upper 20%)"),
