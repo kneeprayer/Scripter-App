@@ -17,7 +17,8 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const MLX_TRANSLATE_WORKER_PY: &str = r#"
 import json, sys, warnings
 warnings.filterwarnings("ignore")
-from mlx_lm import load, generate
+import time
+from mlx_lm import load, generate, stream_generate
 try:
     from mlx_lm.sample_utils import make_logits_processors
     _REPETITION_PROCS = make_logits_processors(repetition_penalty=1.18)
@@ -75,7 +76,16 @@ for raw in sys.stdin:
         gen_kwargs = {"max_tokens": max_tok, "verbose": False}
         if _REPETITION_PROCS is not None:
             gen_kwargs["logits_processors"] = _REPETITION_PROCS
-        out = generate(model, tok, prompt=prompt, **gen_kwargs)
+        if mode == "ocr":
+            out, shown = "", time.monotonic()
+            gen_kwargs.pop("verbose")
+            for part in stream_generate(model, tok, prompt=prompt, **gen_kwargs):
+                out += part.text
+                if time.monotonic() - shown >= 0.1:
+                    shown = time.monotonic()
+                    print(json.dumps({"partial": out}, ensure_ascii=False), flush=True)
+        else:
+            out = generate(model, tok, prompt=prompt, **gen_kwargs)
         print(json.dumps({"text": (out or "").strip()}, ensure_ascii=False), flush=True)
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True)
@@ -267,6 +277,9 @@ struct ReadyMsg {
 
 #[derive(Deserialize)]
 struct RespMsg {
+    /// Unfinished text of a streamed answer; more lines follow until one without it.
+    #[serde(default)]
+    partial: Option<String>,
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
@@ -391,15 +404,17 @@ pub fn resolve_auto_target(stt_lang: &str, text: &str) -> &'static str {
 }
 
 pub async fn translate_text(text: &str, target_lang: &str, model: &str) -> Result<String, String> {
-    translate_with_mode(text, target_lang, model, "speech").await
+    translate_with_mode(text, target_lang, model, "speech", &mut |_| {}).await
 }
 
+/// `on_partial` receives the growing translation while it is generated.
 pub async fn translate_ocr_text(
     text: &str,
     target_lang: &str,
     model: &str,
+    on_partial: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String, String> {
-    translate_with_mode(text, target_lang, model, "ocr").await
+    translate_with_mode(text, target_lang, model, "ocr", on_partial).await
 }
 
 async fn translate_with_mode(
@@ -407,6 +422,7 @@ async fn translate_with_mode(
     target_lang: &str,
     model: &str,
     mode: &str,
+    on_partial: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -433,35 +449,29 @@ async fn translate_with_mode(
     }
 
     let mut resp_line = String::new();
-    let read = tokio::time::timeout(RESPONSE_TIMEOUT, worker.stdout.read_line(&mut resp_line)).await;
-    let Ok(read) = read else {
+    loop {
+        resp_line.clear();
+        let read = tokio::time::timeout(RESPONSE_TIMEOUT, worker.stdout.read_line(&mut resp_line));
+        let failure = match read.await {
+            Err(_) => "번역 워커 응답 시간 초과".to_owned(),
+            Ok(Err(e)) => format!("번역 응답 수신 실패: {e}"),
+            Ok(Ok(0)) => "로컬 번역 워커가 예기치 않게 종료되었습니다".to_owned(),
+            Ok(Ok(_)) => match serde_json::from_str::<RespMsg>(&resp_line) {
+                Ok(RespMsg { partial: Some(text), .. }) => {
+                    if !text.trim_start().starts_with("<think") {
+                        on_partial(&strip_thinking(&text));
+                    }
+                    continue;
+                }
+                Ok(RespMsg { error: Some(err), .. }) => return Err(format!("번역 오류: {err}")),
+                Ok(RespMsg { text, .. }) => return Ok(strip_thinking(&text.unwrap_or_default())),
+                Err(e) => format!("번역 응답 파싱 실패: {e}"),
+            },
+        };
+        // Out of sync or dead: a reused pipe would answer every request one line late.
         *guard = None;
-        return Err("번역 워커 응답 시간 초과".to_owned());
-    };
-    match read {
-        Ok(0) => {
-            *guard = None;
-            return Err("로컬 번역 워커가 예기치 않게 종료되었습니다".to_owned());
-        }
-        Err(e) => {
-            *guard = None;
-            return Err(format!("번역 응답 수신 실패: {e}"));
-        }
-        Ok(_) => {}
+        return Err(failure);
     }
-
-    let parsed: RespMsg = match serde_json::from_str(&resp_line) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            // Out of sync: a reused pipe would answer every request one line late.
-            *guard = None;
-            return Err(format!("번역 응답 파싱 실패: {e}"));
-        }
-    };
-    if let Some(err) = parsed.error {
-        return Err(format!("번역 오류: {err}"));
-    }
-    Ok(strip_thinking(&parsed.text.unwrap_or_default()))
 }
 
 fn strip_thinking(raw: &str) -> String {

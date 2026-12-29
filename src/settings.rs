@@ -27,7 +27,7 @@ use crate::permissions::{
     open_privacy_pane, request_microphone_access_once, request_screen_capture_access_once, wrap_lines,
 };
 use crate::prefs::{
-    BG_PRESETS, FONT_CHOICES, OCR_SENSITIVITY_DEFAULT, RECORD_DATETIME_PRESETS,
+    BG_PRESETS, FONT_CHOICES, OCR_SENSITIVITY_DEFAULT, OCR_SENSITIVITY_MAX, RECORD_DATETIME_PRESETS,
     RECORD_FILE_FORMATS, VAD_THRESHOLD_DEFAULT, VAD_THRESHOLD_MAX, VAD_THRESHOLD_MIN,
     format_shortcut_display,
 };
@@ -39,8 +39,8 @@ const SIDEBAR_W: f64 = 190.0;
 
 fn tab_titles(lang: UiLang) -> [&'static str; 7] {
     [
-        tr(lang, "장치 · 모델", "機器・モデル", "Devices & Models"),
-        tr(lang, "음성 인식 자막", "音声認識字幕", "Speech Captions"),
+        tr(lang, "일반", "一般", "General"),
+        tr(lang, "음성 인식", "音声認識", "Speech Recognition"),
         tr(lang, "화면 OCR", "画面OCR", "Screen OCR"),
         tr(lang, "녹취록 · 기록", "文字起こし・記録", "Transcript & Logs"),
         tr(lang, "단축키", "ショートカット", "Shortcuts"),
@@ -364,8 +364,8 @@ impl SettingsWindow {
 
         // Right detail pane
         match current_tab {
-            0 => self.build_tab_devices(state, l),
-            1 => self.build_tab_design(state, l),
+            0 => self.build_tab_general(state, l),
+            1 => self.build_tab_speech(state, l),
             2 => self.build_tab_ocr(state, l),
             3 => self.build_tab_record(state, l),
             4 => self.build_tab_shortcuts(state, l),
@@ -374,8 +374,8 @@ impl SettingsWindow {
         }
     }
 
-    fn build_tab_devices(&self, st: &AppState, l: UiLang) {
-        self.add_heading(tr(l, "장치 · 모델", "機器・モデル", "Devices & Models"), 16.0);
+    fn build_tab_general(&self, st: &AppState, l: UiLang) {
+        self.add_heading(tr(l, "일반", "一般", "General"), 16.0);
 
         // 0. App UI Language selector
         self.add_field_label(tr(l, "앱 언어 (메뉴 · 설정)", "アプリ言語 (メニュー・設定)", "App Language (Menus & Settings)"), 48.0);
@@ -495,97 +495,14 @@ impl SettingsWindow {
         });
         self.detail_view.addSubview(&mic_pop);
 
-        // 4. STT model popup
-        self.add_field_label(tr(l, "음성인식 모델", "音声認識モデル", "Speech Recognition Model"), 280.0);
-        let stt_pop = NSPopUpButton::initWithFrame_pullsDown(
-            NSPopUpButton::alloc(self.mtm),
-            CGRect::new(CGPoint::new(24.0, 300.0), CGSize::new(450.0, 28.0)),
-            false,
-        );
-        let mut stt_ids = vec!["auto".to_owned()];
-        stt_pop.addItemWithTitle(&NSString::from_str(tr(
-            l,
-            "자동 (영어 → Parakeet-TDT-0.6B-v2 / 그 외 → Whisper)",
-            "自動 (英語 → Parakeet-TDT-0.6B-v2 / その他 → Whisper)",
-            "Auto (English → Parakeet-TDT-0.6B-v2 / Others → Whisper)",
-        )));
-        for opt in &st.stt_models {
-            stt_ids.push(opt.id.clone());
-            stt_pop.addItemWithTitle(&NSString::from_str(&opt.label));
-        }
-        let stt_sel = stt_ids
-            .iter()
-            .position(|id| *id == st.prefs.stt_model)
-            .unwrap_or(0);
-        stt_pop.selectItemAtIndex(stt_sel as isize);
-        let act = Rc::clone(&self.on_action);
-        self.hub.bind(&stt_pop, move |sender| {
-            let idx: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
-            if idx >= 0
-                && let Some(id) = stt_ids.get(idx as usize)
-            {
-                act(AppAction::SetSttModel(id.clone()));
-            }
-        });
-        self.detail_view.addSubview(&stt_pop);
-
-        let hint = make_label(
-            self.mtm,
-            tr(
-                l,
-                "자동 모드: 언어가 영어일 때 Parakeet-TDT-0.6B-v2(MLX), 한국어·일본어·자동일 때 Whisper 사용",
-                "自動モード: 英語選択時は Parakeet-TDT-0.6B-v2(MLX)、その他は Whisper を自動使用",
-                "Auto: uses Parakeet-TDT-0.6B-v2 (MLX) for English and Whisper Metal for all other languages",
-            ),
-            11.2,
-            false,
-            true,
-        );
-        hint.setFrame(CGRect::new(CGPoint::new(24.0, 332.0), CGSize::new(535.0, 18.0)));
-        self.detail_view.addSubview(&hint);
-
-        // 5. LLM translation model popup
-        self.add_field_label(tr(l, "번역 모델 (로컬 MLX 직접 호출)", "翻訳モデル (ローカルMLX直接実行)", "Translation Model (Direct Local MLX)"), 360.0);
-        let llm_pop = NSPopUpButton::initWithFrame_pullsDown(
-            NSPopUpButton::alloc(self.mtm),
-            CGRect::new(CGPoint::new(24.0, 380.0), CGSize::new(450.0, 28.0)),
-            false,
-        );
-        let mut llm_ids: Vec<String> = Vec::new();
-        if st.llm_models.is_empty() {
-            llm_pop.addItemWithTitle(&NSString::from_str(tr(l, "(로컬 MLX 모델 없음)", "(ローカルMLXモデルなし)", "(No local MLX models)")));
-            llm_ids.push(String::new());
-        } else {
-            for m in &st.llm_models {
-                llm_ids.push(m.clone());
-                llm_pop.addItemWithTitle(&NSString::from_str(m));
-            }
-        }
-        let llm_sel = llm_ids
-            .iter()
-            .position(|id| *id == st.prefs.llm_model)
-            .unwrap_or(0);
-        llm_pop.selectItemAtIndex(llm_sel as isize);
-        let act = Rc::clone(&self.on_action);
-        self.hub.bind(&llm_pop, move |sender| {
-            let idx: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
-            if idx >= 0
-                && let Some(id) = llm_ids.get(idx as usize)
-                && !id.is_empty()
-            {
-                act(AppAction::SetLlmModel(id.clone()));
-            }
-        });
-        self.detail_view.addSubview(&llm_pop);
-
         let refresh = make_push_button(self.mtm, tr(l, "장치 · 모델 새로고침", "機器・モデルを更新", "Refresh Devices & Models"));
-        refresh.setFrame(CGRect::new(CGPoint::new(24.0, 424.0), CGSize::new(190.0, 30.0)));
+        refresh.setFrame(CGRect::new(CGPoint::new(24.0, 288.0), CGSize::new(190.0, 30.0)));
         let act = Rc::clone(&self.on_action);
         self.hub.bind(&refresh, move |_| act(AppAction::RefreshModels));
         self.detail_view.addSubview(&refresh);
     }
 
-    fn build_tab_design(&self, st: &AppState, l: UiLang) {
+    fn build_tab_speech(&self, st: &AppState, l: UiLang) {
         let pane_w = WIN_W - SIDEBAR_W;
         let doc_h = 980.0;
 
@@ -596,17 +513,25 @@ impl SettingsWindow {
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(false);
 
-        // `page` holds the speech detection section on top and the caption design sections below it.
-        let detect_h = 124.0;
+        // `page` stacks three blocks: models, speech detection, and the caption design sections.
+        let models_h = 186.0;
+        let detect_h = 192.0;
+        let doc_y = models_h + detect_h;
         let page = FlippedView::new(
             self.mtm,
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(pane_w - 16.0, detect_h + doc_h)),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(pane_w - 16.0, doc_y + doc_h)),
         );
-        self.add_speech_detection_section(&page, st, l);
+        self.add_models_section(&page, st, l);
+        let detect = FlippedView::new(
+            self.mtm,
+            CGRect::new(CGPoint::new(0.0, models_h), CGSize::new(pane_w - 16.0, detect_h)),
+        );
+        self.add_speech_detection_section(&detect, st, l);
+        page.addSubview(&detect);
 
         let doc = FlippedView::new(
             self.mtm,
-            CGRect::new(CGPoint::new(0.0, detect_h), CGSize::new(pane_w - 16.0, doc_h)),
+            CGRect::new(CGPoint::new(0.0, doc_y), CGSize::new(pane_w - 16.0, doc_h)),
         );
         page.addSubview(&doc);
 
@@ -930,6 +855,132 @@ impl SettingsWindow {
         self.detail_view.addSubview(&scroll);
     }
 
+    fn make_monitor_popup(
+        &self,
+        st: &AppState,
+        l: UiLang,
+        selected: usize,
+        action: fn(usize) -> AppAction,
+    ) -> Retained<NSPopUpButton> {
+        let pop = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(450.0, 28.0)),
+            false,
+        );
+        let mut ids: Vec<usize> = Vec::new();
+        for m in &st.monitors {
+            ids.push(m.idx);
+            pop.addItemWithTitle(&NSString::from_str(&m.label));
+        }
+        if ids.is_empty() {
+            ids.push(0);
+            pop.addItemWithTitle(&NSString::from_str(tr(l, "기본 모니터", "メインモニター", "Main Display")));
+        }
+        pop.selectItemAtIndex(ids.iter().position(|id| *id == selected).unwrap_or(0) as isize);
+        let act = Rc::clone(&self.on_action);
+        self.hub.bind(&pop, move |sender| {
+            let idx: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
+            if let Some(id) = usize::try_from(idx).ok().and_then(|i| ids.get(i)) {
+                act(action(*id));
+            }
+        });
+        pop
+    }
+
+    fn add_models_section(&self, page: &FlippedView, st: &AppState, l: UiLang) {
+        let title = make_label(self.mtm, tr(l, "모델", "モデル", "Models"), 15.5, true, false);
+        title.setFrame(CGRect::new(CGPoint::new(24.0, 18.0), CGSize::new(480.0, 22.0)));
+        page.addSubview(&title);
+        let field_label = |text: &str, y: f64| {
+            let lbl = make_label(self.mtm, text, 12.5, true, false);
+            lbl.setFrame(CGRect::new(CGPoint::new(24.0, y), CGSize::new(400.0, 18.0)));
+            page.addSubview(&lbl);
+        };
+
+        // STT model popup
+        field_label(tr(l, "음성인식 모델", "音声認識モデル", "Speech Recognition Model"), 50.0);
+        let stt_pop = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            CGRect::new(CGPoint::new(24.0, 70.0), CGSize::new(450.0, 28.0)),
+            false,
+        );
+        let mut stt_ids = vec!["auto".to_owned()];
+        stt_pop.addItemWithTitle(&NSString::from_str(tr(
+            l,
+            "자동 (영어 → Parakeet-TDT-0.6B-v2 / 그 외 → Whisper)",
+            "自動 (英語 → Parakeet-TDT-0.6B-v2 / その他 → Whisper)",
+            "Auto (English → Parakeet-TDT-0.6B-v2 / Others → Whisper)",
+        )));
+        for opt in &st.stt_models {
+            stt_ids.push(opt.id.clone());
+            stt_pop.addItemWithTitle(&NSString::from_str(&opt.label));
+        }
+        let stt_sel = stt_ids
+            .iter()
+            .position(|id| *id == st.prefs.stt_model)
+            .unwrap_or(0);
+        stt_pop.selectItemAtIndex(stt_sel as isize);
+        let act = Rc::clone(&self.on_action);
+        self.hub.bind(&stt_pop, move |sender| {
+            let idx: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
+            if idx >= 0
+                && let Some(id) = stt_ids.get(idx as usize)
+            {
+                act(AppAction::SetSttModel(id.clone()));
+            }
+        });
+        page.addSubview(&stt_pop);
+
+        let hint = make_label(
+            self.mtm,
+            tr(
+                l,
+                "자동 모드: 언어가 영어일 때 Parakeet-TDT-0.6B-v2(MLX), 한국어·일본어·자동일 때 Whisper 사용",
+                "自動モード: 英語選択時は Parakeet-TDT-0.6B-v2(MLX)、その他は Whisper を自動使用",
+                "Auto: uses Parakeet-TDT-0.6B-v2 (MLX) for English and Whisper Metal for all other languages",
+            ),
+            11.2,
+            false,
+            true,
+        );
+        hint.setFrame(CGRect::new(CGPoint::new(24.0, 102.0), CGSize::new(535.0, 18.0)));
+        page.addSubview(&hint);
+
+        // LLM translation model popup
+        field_label(tr(l, "번역 모델 (로컬 MLX 직접 호출)", "翻訳モデル (ローカルMLX直接実行)", "Translation Model (Direct Local MLX)"), 130.0);
+        let llm_pop = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            CGRect::new(CGPoint::new(24.0, 150.0), CGSize::new(450.0, 28.0)),
+            false,
+        );
+        let mut llm_ids: Vec<String> = Vec::new();
+        if st.llm_models.is_empty() {
+            llm_pop.addItemWithTitle(&NSString::from_str(tr(l, "(로컬 MLX 모델 없음)", "(ローカルMLXモデルなし)", "(No local MLX models)")));
+            llm_ids.push(String::new());
+        } else {
+            for m in &st.llm_models {
+                llm_ids.push(m.clone());
+                llm_pop.addItemWithTitle(&NSString::from_str(m));
+            }
+        }
+        let llm_sel = llm_ids
+            .iter()
+            .position(|id| *id == st.prefs.llm_model)
+            .unwrap_or(0);
+        llm_pop.selectItemAtIndex(llm_sel as isize);
+        let act = Rc::clone(&self.on_action);
+        self.hub.bind(&llm_pop, move |sender| {
+            let idx: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
+            if idx >= 0
+                && let Some(id) = llm_ids.get(idx as usize)
+                && !id.is_empty()
+            {
+                act(AppAction::SetLlmModel(id.clone()));
+            }
+        });
+        page.addSubview(&llm_pop);
+    }
+
     fn add_speech_detection_section(&self, page: &FlippedView, st: &AppState, l: UiLang) {
         let title = make_label(self.mtm, tr(l, "음성 감지", "音声検出", "Speech Detection"), 15.5, true, false);
         title.setFrame(CGRect::new(CGPoint::new(24.0, 18.0), CGSize::new(480.0, 22.0)));
@@ -975,6 +1026,24 @@ impl SettingsWindow {
         );
         hint.setFrame(CGRect::new(CGPoint::new(24.0, 98.0), CGSize::new(520.0, 18.0)));
         page.addSubview(&hint);
+
+        let mon_lbl = make_label(
+            self.mtm,
+            tr(
+                l,
+                "자막 표시 모니터 (투명 플로팅 모드)",
+                "字幕の表示モニター（透明フローティング）",
+                "Caption Display (Transparent Floating)",
+            ),
+            12.5,
+            true,
+            false,
+        );
+        mon_lbl.setFrame(CGRect::new(CGPoint::new(24.0, 130.0), CGSize::new(400.0, 18.0)));
+        page.addSubview(&mon_lbl);
+        let mon_pop = self.make_monitor_popup(st, l, st.prefs.selected_monitor, AppAction::SetMonitor);
+        mon_pop.setFrame(CGRect::new(CGPoint::new(24.0, 152.0), CGSize::new(450.0, 28.0)));
+        page.addSubview(&mon_pop);
     }
 
     fn build_tab_ocr(&self, st: &AppState, l: UiLang) {
@@ -1035,13 +1104,13 @@ impl SettingsWindow {
         sens_lbl.setFrame(CGRect::new(CGPoint::new(24.0, 80.0), CGSize::new(360.0, 18.0)));
         doc.addSubview(&sens_lbl);
 
-        let sens_slider = make_slider(self.mtm, 0.0, 100.0, f64::from(ocr.sensitivity));
+        let sens_slider = make_slider(self.mtm, 0.0, f64::from(OCR_SENSITIVITY_MAX), f64::from(ocr.sensitivity));
         sens_slider.setFrame(CGRect::new(CGPoint::new(24.0, 100.0), CGSize::new(420.0, 22.0)));
         let act = Rc::clone(&self.on_action);
         let sens_lbl_c = sens_lbl.clone();
         self.hub.bind(&sens_slider, move |sender| {
             let v: f64 = unsafe { msg_send![sender, doubleValue] };
-            let v = v.round().clamp(0.0, 100.0) as u8;
+            let v = v.round().clamp(0.0, f64::from(OCR_SENSITIVITY_MAX)) as u8;
             sens_lbl_c.setStringValue(&NSString::from_str(&describe_sens(v)));
             act(AppAction::SetOcrSensitivity(v));
         });
@@ -1051,9 +1120,9 @@ impl SettingsWindow {
             self.mtm,
             tr(
                 l,
-                "높이면 작은 글자 변화도 감지하고, 낮추면 큰 변화만 감지해 전력을 아낍니다.",
-                "上げると細かな文字変化も検知し、下げると大きな変化のみ検知して省電力になります。",
-                "Higher reacts to subtle text changes; lower reacts to large ones only and saves power.",
+                "100보다 높이면 더 빠르게, 숫자·짧은 글자까지 인식합니다. 낮추면 전력을 아낍니다.",
+                "100より上げるとより速く、数字や短い文字も認識します。下げると省電力になります。",
+                "Above 100: faster, and includes numbers and very short text. Lower saves power.",
             ),
             11.2,
             false,
@@ -1070,34 +1139,9 @@ impl SettingsWindow {
 
         // Capture monitor
         add_lbl(tr(l, "캡쳐 영역 모니터", "キャプチャ対象モニター", "Capture Display"), 180.0);
-        let cap_mon_pop = NSPopUpButton::initWithFrame_pullsDown(
-            NSPopUpButton::alloc(self.mtm),
-            CGRect::new(CGPoint::new(24.0, 202.0), CGSize::new(450.0, 28.0)),
-            false,
-        );
-        let mut cap_mon_ids: Vec<usize> = Vec::new();
-        for m in &st.monitors {
-            cap_mon_ids.push(m.idx);
-            cap_mon_pop.addItemWithTitle(&NSString::from_str(&m.label));
-        }
-        if cap_mon_ids.is_empty() {
-            cap_mon_ids.push(0);
-            cap_mon_pop.addItemWithTitle(&NSString::from_str(tr(l, "기본 모니터", "メインモニター", "Main Display")));
-        }
-        let cap_mon_sel = cap_mon_ids
-            .iter()
-            .position(|id| *id == ocr.capture_monitor)
-            .unwrap_or(0);
-        cap_mon_pop.selectItemAtIndex(cap_mon_sel as isize);
-        let act = Rc::clone(&self.on_action);
-        self.hub.bind(&cap_mon_pop, move |sender| {
-            let idx: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
-            if idx >= 0
-                && let Some(mon_idx) = cap_mon_ids.get(idx as usize)
-            {
-                act(AppAction::SetOcrCaptureMonitor(*mon_idx));
-            }
-        });
+        let cap_mon_pop =
+            self.make_monitor_popup(st, l, ocr.capture_monitor, AppAction::SetOcrCaptureMonitor);
+        cap_mon_pop.setFrame(CGRect::new(CGPoint::new(24.0, 202.0), CGSize::new(450.0, 28.0)));
         doc.addSubview(&cap_mon_pop);
 
         // Display monitor (independent from capture monitor!)
@@ -1105,34 +1149,9 @@ impl SettingsWindow {
             tr(l, "번역 표시 모니터 (다른 모니터 지정 가능)", "翻訳表示モニター（別モニター指定可）", "Translation Display (Independent Monitor)"),
             240.0,
         );
-        let disp_mon_pop = NSPopUpButton::initWithFrame_pullsDown(
-            NSPopUpButton::alloc(self.mtm),
-            CGRect::new(CGPoint::new(24.0, 262.0), CGSize::new(450.0, 28.0)),
-            false,
-        );
-        let mut disp_mon_ids: Vec<usize> = Vec::new();
-        for m in &st.monitors {
-            disp_mon_ids.push(m.idx);
-            disp_mon_pop.addItemWithTitle(&NSString::from_str(&m.label));
-        }
-        if disp_mon_ids.is_empty() {
-            disp_mon_ids.push(0);
-            disp_mon_pop.addItemWithTitle(&NSString::from_str(tr(l, "기본 모니터", "メインモニター", "Main Display")));
-        }
-        let disp_mon_sel = disp_mon_ids
-            .iter()
-            .position(|id| *id == ocr.display_monitor)
-            .unwrap_or(0);
-        disp_mon_pop.selectItemAtIndex(disp_mon_sel as isize);
-        let act = Rc::clone(&self.on_action);
-        self.hub.bind(&disp_mon_pop, move |sender| {
-            let idx: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
-            if idx >= 0
-                && let Some(mon_idx) = disp_mon_ids.get(idx as usize)
-            {
-                act(AppAction::SetOcrDisplayMonitor(*mon_idx));
-            }
-        });
+        let disp_mon_pop =
+            self.make_monitor_popup(st, l, ocr.display_monitor, AppAction::SetOcrDisplayMonitor);
+        disp_mon_pop.setFrame(CGRect::new(CGPoint::new(24.0, 262.0), CGSize::new(450.0, 28.0)));
         doc.addSubview(&disp_mon_pop);
 
         // OCR language & Target language side by side

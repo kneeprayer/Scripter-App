@@ -60,6 +60,7 @@ struct OverlayViewState {
     prefs: Prefs,
     src_text: String,
     dst_text: String,
+    running: bool,
     editing: bool,
     toast: Option<String>,
     drag: Option<(DragTarget, CGPoint, BoxRectPct)>,
@@ -169,7 +170,8 @@ define_class!(
                 }
 
                 // Optional subtle corner-bracket borders around speech/translation caption boxes (off by default)
-                if !st.editing
+                if st.running
+                    && !st.editing
                     && st.prefs.caption_border_enabled
                     && st.prefs.caption_border_opacity > 0
                 {
@@ -322,6 +324,7 @@ impl OverlayView {
         prefs: &Prefs,
         src_text: &str,
         dst_text: &str,
+        running: bool,
         editing: bool,
         toast: Option<&str>,
     ) {
@@ -332,7 +335,8 @@ impl OverlayView {
             st.src_text.push_str(src_text);
             st.dst_text.clear();
             st.dst_text.push_str(dst_text);
-            st.editing = editing;
+            st.running = running;
+        st.editing = editing;
             st.toast = toast.map(str::to_owned);
         }
         self.setNeedsDisplay(true);

@@ -9,7 +9,8 @@ pub const VAD_THRESHOLD_MIN: u8 = 5;
 pub const VAD_THRESHOLD_MAX: u8 = 40;
 pub const VAD_THRESHOLD_DEFAULT: u8 = 14;
 
-pub const OCR_SENSITIVITY_DEFAULT: u8 = 50;
+pub const OCR_SENSITIVITY_DEFAULT: u8 = 100;
+pub const OCR_SENSITIVITY_MAX: u8 = 200;
 
 pub const LANG_ORDER: [&str; 4] = ["auto", "ko", "ja", "en"];
 
@@ -100,7 +101,7 @@ pub struct OcrPrefs {
     pub show_capture_border: bool,
     pub border_color: String,
     pub border_opacity: u8,
-    /// 0 (only large text changes) ..= 100 (subtle changes)
+    /// 0 (large text changes only) ..= `OCR_SENSITIVITY_MAX` (fastest, also short and numeric text)
     #[serde(deserialize_with = "deserialize_ocr_sensitivity")]
     pub sensitivity: u8,
     pub capture_box: BoxRectPct,
@@ -128,7 +129,7 @@ fn deserialize_ocr_sensitivity<'de, D: serde::Deserializer<'de>>(d: D) -> Result
         Name(String),
     }
     Ok(match Saved::deserialize(d)? {
-        Saved::Level(v) => v.min(100),
+        Saved::Level(v) => v.min(OCR_SENSITIVITY_MAX),
         Saved::Name(name) => match name.as_str() {
             "low" => 0,
             "high" => 100,
@@ -460,7 +461,7 @@ mod tests {
 
     #[test]
     fn ocr_sensitivity_reads_old_names_and_new_levels() {
-        for (saved, level) in [("\"low\"", 0), ("\"medium\"", 50), ("\"high\"", 100), ("73", 73), ("200", 100)] {
+        for (saved, level) in [("\"low\"", 0), ("\"medium\"", 100), ("\"high\"", 100), ("73", 73), ("250", 200)] {
             let json = format!(r#"{{"stt_lang":"ko","ocr":{{"sensitivity":{saved}}}}}"#);
             let prefs: Prefs = serde_json::from_str(&json).unwrap();
             assert_eq!((prefs.ocr.sensitivity, prefs.stt_lang.as_str()), (level, "ko"));

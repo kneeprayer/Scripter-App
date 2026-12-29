@@ -983,11 +983,28 @@ fn build_sub_entries(kind: SubmenuKind, st: &AppState) -> Vec<MenuEntry> {
                     close_after: true,
                     action: AppAction::ToggleEditLayout,
                 },
-                MenuEntry::Separator,
-                MenuEntry::Heading(
-                    tr(l, "번역 언어", "翻訳先言語", "Target Language").to_owned(),
-                ),
             ];
+            if !st.monitors.is_empty() {
+                v.push(MenuEntry::Separator);
+                v.push(MenuEntry::Heading(
+                    tr(l, "자막 표시 모니터", "字幕の表示モニター", "Caption Display").to_owned(),
+                ));
+                for m in &st.monitors {
+                    v.push(MenuEntry::Item {
+                        label: m.label.clone(),
+                        checked: Some(st.prefs.selected_monitor == m.idx),
+                        shortcut: String::new(),
+                        submenu: None,
+                        danger: false,
+                        close_after: false,
+                        action: AppAction::SetMonitor(m.idx),
+                    });
+                }
+            }
+            v.push(MenuEntry::Separator);
+            v.push(MenuEntry::Heading(
+                tr(l, "번역 언어", "翻訳先言語", "Target Language").to_owned(),
+            ));
             for code in ["auto", "ko", "ja", "en"] {
                 v.push(MenuEntry::Item {
                     label: target_lang_label(l, code).to_owned(),

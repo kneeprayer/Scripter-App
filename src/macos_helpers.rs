@@ -257,6 +257,36 @@ pub fn truncate_to_max_lines(
     }
 }
 
+/// Shrinks the font (to 55%, at least 11pt) before cutting text off with `…`. The text never gets
+/// taller than `max_lines` lines of the original size or than `height`.
+pub fn fit_text(
+    text: &str,
+    font_name: &str,
+    size: f64,
+    width: f64,
+    height: f64,
+    max_lines: usize,
+) -> (Retained<NSFont>, String) {
+    let line_height = |font: &NSFont| -> f64 {
+        let manager = NSLayoutManager::new();
+        let h: f64 = unsafe { msg_send![&manager, defaultLineHeightForFont: font] };
+        h.max(1.0)
+    };
+    let smallest = (size * 0.55).max(11.0).min(size);
+    let mut current = size;
+    let mut font = ns_font(font_name, current);
+    let budget = height.min(max_lines as f64 * line_height(&font)) + 0.5;
+    loop {
+        let fitting = ((budget / line_height(&font)) as usize).max(1);
+        if current <= smallest || count_wrapped_lines(text, &font, width) <= fitting {
+            let fitted = truncate_to_max_lines(text, &font, width, fitting);
+            return (font, fitted);
+        }
+        current = (current - 1.0).max(smallest);
+        font = ns_font(font_name, current);
+    }
+}
+
 /// Builds an NSAttributedString with font, color, and alignment for crisp CoreText drawing.
 pub fn make_attributed_string(
     text: &str,
@@ -320,5 +350,25 @@ pub fn pick_folder_native(mtm: MainThreadMarker, lang: UiLang) -> Option<String>
             .map(|s| s.to_string())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_shrinks_to_show_more_before_it_is_cut() {
+        let list = |n: usize| (0..n).map(|i| format!("item {i}")).collect::<Vec<_>>().join("\n");
+        let fit = |n: usize| fit_text(&list(n), "system", 20.0, 600.0, 200.0, 8);
+
+        let (font, text) = fit(5);
+        assert_eq!((font.pointSize(), text), (20.0, list(5)));
+        let (font, text) = fit(12);
+        assert!(font.pointSize() < 20.0 && font.pointSize() >= 11.0);
+        assert_eq!(text, list(12));
+        let (font, text) = fit(60);
+        assert_eq!(font.pointSize(), 11.0);
+        assert!(text.ends_with('…') && text.lines().count() > 8);
     }
 }

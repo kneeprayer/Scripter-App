@@ -21,7 +21,7 @@ use objc2_foundation::NSObjectProtocol;
 use crate::app_state::AppAction;
 use crate::i18n::{UiLang, position_preset_label, tr};
 use crate::macos_helpers::{
-    make_attributed_string, ns_color_hex, ns_font, ns_font_bold, truncate_to_max_lines,
+    fit_text, make_attributed_string, ns_color_hex, ns_font, ns_font_bold, truncate_to_max_lines,
 };
 use crate::prefs::{BoxRectPct, OcrPrefs};
 
@@ -1276,10 +1276,12 @@ fn draw_result_box(
         dst_text
     };
 
-    let dst_font = ns_font(&ocr.font, f64::from(ocr.font_size));
-    let shadow_col = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.85);
     let max_lines = usize::from(ocr.max_lines.max(1));
-    let dst_fitted = truncate_to_max_lines(dst_display, &dst_font, inset.size.width, max_lines);
+    let fit_dst = |height: f64| {
+        let size = f64::from(ocr.font_size);
+        fit_text(dst_display, &ocr.font, size, inset.size.width, height, max_lines)
+    };
+    let shadow_col = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.85);
 
     if ocr.show_source && (!src_text.trim().is_empty() || editing) {
         let src_display = if src_text.trim().is_empty() {
@@ -1313,6 +1315,7 @@ fn draw_result_box(
             CGPoint::new(inset.origin.x, inset.origin.y + src_h + 8.0),
             CGSize::new(inset.size.width, (inset.size.height - src_h - 8.0).max(20.0)),
         );
+        let (dst_font, dst_fitted) = fit_dst(dst_area.size.height);
         draw_shadowed_centered(
             &dst_fitted,
             &dst_font,
@@ -1321,6 +1324,7 @@ fn draw_result_box(
             dst_area,
         );
     } else {
+        let (dst_font, dst_fitted) = fit_dst(inset.size.height);
         draw_shadowed_centered(
             &dst_fitted,
             &dst_font,

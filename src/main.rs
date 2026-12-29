@@ -52,7 +52,7 @@ use crate::permissions::{
     current_app_bundle_path,
 };
 use crate::prefs::{
-    CaptionBoxes, OcrPrefs, Prefs, ShortcutPrefs, VAD_THRESHOLD_MAX, VAD_THRESHOLD_MIN,
+    CaptionBoxes, OCR_SENSITIVITY_MAX, OcrPrefs, Prefs, ShortcutPrefs, VAD_THRESHOLD_MAX, VAD_THRESHOLD_MIN,
     default_downloads_dir, next_lang, save_prefs,
 };
 use crate::settings::SettingsWindow;
@@ -104,7 +104,7 @@ impl Controller {
         let dst = st.displayed_dst();
         self.overlay
             .view
-            .update(&st.prefs, &src, &dst, st.editing_layout, toast.as_deref());
+            .update(&st.prefs, &src, &dst, st.running, st.editing_layout, toast.as_deref());
     }
 
     fn sync_ocr_windows(&self) {
@@ -354,6 +354,7 @@ impl Controller {
                 st.prefs.selected_monitor = idx;
                 save_and_push_engine = true;
                 window_mode_changed = true;
+                rebuild_settings = true;
             }
             AppAction::ToggleEditLayout => {
                 let mut st = self.state.borrow_mut();
@@ -561,6 +562,8 @@ impl Controller {
             AppAction::ToggleOcr => {
                 let mut st = self.state.borrow_mut();
                 st.prefs.ocr.enabled = !st.prefs.ocr.enabled;
+                st.ocr_src.clear();
+                st.ocr_dst.clear();
                 let l = UiLang::resolve(&st.prefs.ui_lang);
                 let msg = if st.prefs.ocr.enabled {
                     tr(l, "화면 OCR 켜짐", "画面OCRオン", "Screen OCR On")
@@ -757,7 +760,7 @@ impl Controller {
                 sync_ocr_ui = true;
             }
             AppAction::SetOcrSensitivity(level) => {
-                self.state.borrow_mut().prefs.ocr.sensitivity = level.min(100);
+                self.state.borrow_mut().prefs.ocr.sensitivity = level.min(OCR_SENSITIVITY_MAX);
                 save_and_push_engine = true;
                 push_ocr_config = true;
             }
@@ -902,7 +905,11 @@ impl Controller {
                 EngineEvent::RunningChanged(running) => {
                     let mut st = self.state.borrow_mut();
                     st.running = running;
+                    if !running {
+                        st.clear_subtitles();
+                    }
                     need_tray = true;
+                    need_overlay = true;
                 }
                 EngineEvent::Level { rms, speaking } => {
                     let mut st = self.state.borrow_mut();
@@ -956,6 +963,8 @@ impl Controller {
         // 2b. Drain Screen OCR engine events
         for ev in self.ocr_engine.drain_events() {
             match ev {
+                // A translation still in progress when OCR was turned off
+                OcrEvent::Result { .. } if !self.state.borrow().prefs.ocr.enabled => {}
                 OcrEvent::Result { src, dst } => {
                     let mut st = self.state.borrow_mut();
                     st.ocr_src = src;
@@ -1149,6 +1158,11 @@ impl Controller {
         let dst_width = self.overlay.view.box_inner_width(false);
 
         let mut st = self.state.borrow_mut();
+        // The last utterance is still transcribed (and recorded) after turning speech off, but its
+        // caption must not reappear on screen.
+        if !st.running {
+            return;
+        }
         if !is_final && seq < st.final_seq {
             return;
         }

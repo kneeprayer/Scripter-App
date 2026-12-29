@@ -6,10 +6,10 @@
 //! - Stage 1: Ultra-low-CPU **Glyph-Stroke Anchor Probe** (~2-10µs) — samples up to 48 high-contrast text-stroke
 //!            pixels inside previous Vision text bounding boxes + an 80-pixel guard grid across the box.
 //!            Skips Vision OCR completely when anchors have not changed.
-//! - Stage 2: Stability debounce gate (1 settled frame ~140ms) + adaptive polling interval (220ms -> 420ms).
+//! - Stage 2: Stability debounce gate (1 settled frame) + adaptive polling interval, both set by the sensitivity.
 //! - Stage 3: Apple Vision (`RecognizeTextRequest`, macOS 15+, Neural Engine) + normalized Levenshtein
-//!            text similarity filter (>= 96% skips re-translation).
-//! - Stage 4: Direct local MLX translation via `crate::translate::translate_text` (coalesced latest-only).
+//!            text similarity filter (>= 96% skips re-translation), per visual text block.
+//! - Stage 4: Direct local MLX translation via `crate::translate::translate_text` (changed blocks only, streamed).
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::mpsc;
@@ -27,7 +27,7 @@ use objc2_screen_capture_kit::{
 };
 use serde::Deserialize;
 
-use crate::prefs::{BoxRectPct, OcrPrefs};
+use crate::prefs::{BoxRectPct, OCR_SENSITIVITY_DEFAULT, OCR_SENSITIVITY_MAX, OcrPrefs};
 use crate::transcript::{RecordOptions, TranscriptWriter};
 use crate::translate::{resolve_auto_target, translate_ocr_text};
 
@@ -197,8 +197,47 @@ struct ProbeThresholds {
     dense_changed: usize,
 }
 
-/// Dense changes trigger OCR at most this often, which bounds the cost over moving video.
-const DENSE_OCR_INTERVAL: Duration = Duration::from_secs(1);
+/// Value between the ones given for sensitivity 0, 50, 100 and 200.
+fn interpolate(sensitivity: u8, at: [f32; 4]) -> f32 {
+    let level = f32::from(sensitivity.min(OCR_SENSITIVITY_MAX));
+    let (from, to, t) = if level <= 50.0 {
+        (at[0], at[1], level / 50.0)
+    } else if level <= 100.0 {
+        (at[1], at[2], (level - 50.0) / 50.0)
+    } else {
+        (at[2], at[3], (level - 100.0) / 100.0)
+    };
+    from + (to - from) * t
+}
+
+/// How eagerly the screen is polled. The slider trades power for latency.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ProbeTiming {
+    settling: Duration,
+    active: Duration,
+    idle: Duration,
+    /// Longest wait for a moving picture to settle.
+    max_settle: Duration,
+    /// Dense changes trigger OCR at most this often, which bounds the cost over moving video.
+    dense_interval: Duration,
+}
+
+impl ProbeTiming {
+    fn new(sensitivity: u8) -> Self {
+        let ms = |slow: f32, default: f32, fast: f32| {
+            let v = interpolate(sensitivity, [slow, slow, default, fast]);
+            Duration::from_millis(v.round() as u64)
+        };
+        Self {
+            settling: ms(140.0, 80.0, 40.0),
+            active: ms(220.0, 120.0, 80.0),
+            idle: ms(420.0, 160.0, 80.0),
+            max_settle: ms(450.0, 240.0, 160.0),
+            dense_interval: ms(1000.0, 300.0, 120.0),
+        }
+    }
+}
+
 
 impl AnchorProbe {
     fn reset(&mut self) {
@@ -211,8 +250,8 @@ impl AnchorProbe {
         self.last_ocr_at = None;
     }
 
-    fn dense_changed(&self, frame: &BgraFrame, thr: &ProbeThresholds) -> bool {
-        if self.last_ocr_at.is_none_or(|t| t.elapsed() < DENSE_OCR_INTERVAL) {
+    fn dense_changed(&self, frame: &BgraFrame, thr: &ProbeThresholds, interval: Duration) -> bool {
+        if self.last_ocr_at.is_none_or(|t| t.elapsed() < interval) {
             return false;
         }
         let now = frame.dense_luma();
@@ -226,18 +265,15 @@ impl AnchorProbe {
     }
 
     fn thresholds(sensitivity: u8) -> ProbeThresholds {
-        // (pixel delta, changed anchor ratio, changed dense samples) at levels 0, 50 and 100.
+        // (pixel delta, changed anchor ratio, changed dense samples)
         // The dense minimum stays above the ~10 samples of a blinking caret.
-        const LOW: [f32; 3] = [24.0, 0.10, 48.0];
-        const MID: [f32; 3] = [15.0, 0.05, 24.0];
-        const HIGH: [f32; 3] = [10.0, 0.03, 12.0];
-        let level = f32::from(sensitivity.min(100));
-        let (from, to, t) = if level <= 50.0 {
-            (LOW, MID, level / 50.0)
-        } else {
-            (MID, HIGH, (level - 50.0) / 50.0)
+        let at = |i: usize| {
+            interpolate(
+                sensitivity,
+                [[24.0, 0.10, 48.0], [15.0, 0.05, 24.0], [10.0, 0.03, 12.0], [7.0, 0.015, 11.0]]
+                    .map(|row: [f32; 3]| row[i]),
+            )
         };
-        let at = |i: usize| from[i] + (to[i] - from[i]) * t;
         ProbeThresholds {
             pixel_delta: at(0).round() as i32,
             anchor_ratio: at(1),
@@ -350,6 +386,7 @@ impl AnchorProbe {
             return ProbeDecision::ReadyForOcr;
         }
         let thr = Self::thresholds(sensitivity);
+        let timing = ProbeTiming::new(sensitivity);
         let (delta_thr, ratio_thr) = (thr.pixel_delta, thr.anchor_ratio);
 
         // If we are waiting for a changing frame to settle:
@@ -357,10 +394,10 @@ impl AnchorProbe {
             let still_moving = Self::diff_ratio(frame, pending, delta_thr) >= ratio_thr;
             let waited_long = self
                 .pending_since
-                .map(|t| t.elapsed() >= Duration::from_millis(450))
+                .map(|t| t.elapsed() >= timing.max_settle)
                 .unwrap_or(false);
             if still_moving && !waited_long {
-                // Still fading / scrolling — update pending snapshot and keep waiting (up to 450ms cap)
+                // Still fading / scrolling — update pending snapshot and keep waiting (up to the max_settle cap)
                 self.pending_anchors = Some(self.snapshot_current(frame));
                 self.last_change_at = Some(Instant::now());
                 return ProbeDecision::Changing;
@@ -384,7 +421,7 @@ impl AnchorProbe {
         };
         let guard_changed = Self::diff_ratio(frame, &self.guard_anchors, delta_thr) >= guard_thr;
 
-        if glyph_changed || guard_changed || self.dense_changed(frame, &thr) {
+        if glyph_changed || guard_changed || self.dense_changed(frame, &thr, timing.dense_interval) {
             let now = Instant::now();
             self.pending_anchors = Some(self.snapshot_current(frame));
             self.pending_since = Some(now);
@@ -582,13 +619,8 @@ fn capture_region_cgimage(
 // Stage 3: Apple Vision Neural Engine OCR (`RecognizeTextRequest`)
 // ---------------------------------------------------------------------------
 
-struct OcrVisionOutput {
-    text: String,
-    /// Normalized top-left `(x, y, w, h)` bounding boxes of recognized lines for Stage 1 anchors.
-    boxes_top_left: Vec<(f32, f32, f32, f32)>,
-}
-
-#[derive(Deserialize)]
+/// One recognized line; `x, y, w, h` are normalized with a top-left origin.
+#[derive(Debug, Clone, Deserialize)]
 struct BridgeOcrLine {
     text: String,
     x: f32,
@@ -604,7 +636,7 @@ struct BridgeOcrResponse {
     error: Option<String>,
 }
 
-fn run_apple_vision_ocr(img: &CGImage, ocr_lang: &str) -> Result<OcrVisionOutput, String> {
+fn run_apple_vision_ocr(img: &CGImage, ocr_lang: &str) -> Result<Vec<BridgeOcrLine>, String> {
     let lang_c = CString::new(ocr_lang).unwrap_or_else(|_| CString::new("auto").unwrap());
     let img_ptr = (img as *const CGImage).cast::<c_void>();
     let raw = unsafe { scripter_vision_ocr_cgimage(img_ptr, lang_c.as_ptr()) };
@@ -622,22 +654,66 @@ fn run_apple_vision_ocr(img: &CGImage, ocr_lang: &str) -> Result<OcrVisionOutput
             .unwrap_or_else(|| "Apple Vision OCR 실패".to_owned()));
     }
 
-    let joined = parsed
-        .lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let boxes = parsed
-        .lines
-        .into_iter()
-        .map(|l| (l.x, l.y, l.w, l.h))
-        .collect();
+    Ok(parsed.lines)
+}
 
-    Ok(OcrVisionOutput {
-        text: joined,
-        boxes_top_left: boxes,
-    })
+/// Longest block in lines. Bounds how much is translated again when one line of a long text changes.
+const MAX_BLOCK_LINES: usize = 5;
+
+/// Groups lines that visually continue each other (a wrapped sentence, a two-line subtitle) into
+/// blocks, the unit that is translated and cached. `lines` must be in reading order.
+fn group_blocks(lines: &[BridgeOcrLine], sensitivity: u8) -> Vec<String> {
+    let mut blocks: Vec<Vec<&BridgeOcrLine>> = Vec::new();
+    for line in lines {
+        let continues = |above: &BridgeOcrLine| {
+            let gap = line.y - (above.y + above.h);
+            let overlap = (line.x + line.w).min(above.x + above.w) - line.x.max(above.x);
+            gap > -0.5 * above.h
+                && gap < 0.7 * above.h
+                && line.y > above.y + 0.5 * above.h
+                && line.h < 1.5 * above.h
+                && above.h < 1.5 * line.h
+                && overlap > 0.5 * line.w.min(above.w)
+        };
+        let block = blocks
+            .iter_mut()
+            .rev()
+            .find(|b| b.len() < MAX_BLOCK_LINES && b.last().is_some_and(|l| continues(l)));
+        match block {
+            Some(b) => b.push(line),
+            None => blocks.push(vec![line]),
+        }
+    }
+    blocks
+        .iter()
+        .map(|b| b.iter().map(|l| l.text.trim()).collect::<Vec<_>>().join("\n"))
+        .filter(|text| {
+            is_meaningful_ocr_text(text)
+                || (sensitivity > OCR_SENSITIVITY_DEFAULT && has_some_content(text))
+        })
+        .collect()
+}
+
+/// Recent block translations, so text that stays or comes back is not translated again.
+#[derive(Default)]
+struct TranslationCache(std::collections::VecDeque<(String, String)>);
+
+impl TranslationCache {
+    const CAPACITY: usize = 200;
+
+    fn get(&self, src: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(known, _)| is_same_text(known, src))
+            .map(|(_, dst)| dst.as_str())
+    }
+
+    fn put(&mut self, src: &str, dst: &str) {
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_back();
+        }
+        self.0.push_front((src.to_owned(), dst.to_owned()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -702,7 +778,7 @@ async fn run_ocr_loop(
     event_tx: mpsc::Sender<OcrEvent>,
 ) {
     let mut session = OcrSession::new(initial, event_tx);
-    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    let mut tick = tokio::time::interval(Duration::from_millis(40));
 
     loop {
         tokio::select! {
@@ -725,7 +801,9 @@ struct OcrSession {
     cached_filter: Option<CachedFilter>,
     probe: AnchorProbe,
     writer: TranscriptWriter,
-    last_ocr_text: String,
+    /// Source blocks currently shown.
+    shown_blocks: Vec<String>,
+    cache: TranslationCache,
     last_poll: Instant,
     /// Set while Screen Recording is denied; ScreenCaptureKit is never touched until it clears.
     permission_blocked: bool,
@@ -742,7 +820,8 @@ impl OcrSession {
             cached_filter: None,
             probe: AnchorProbe::default(),
             writer: TranscriptWriter::default(),
-            last_ocr_text: String::new(),
+            shown_blocks: Vec::new(),
+            cache: TranslationCache::default(),
             last_poll: Instant::now(),
             permission_blocked: false,
             retry_at: None,
@@ -757,7 +836,7 @@ impl OcrSession {
     /// Drops everything remembered about the screen so the next frame is recognized from scratch.
     fn forget_screen(&mut self) {
         self.probe.reset();
-        self.last_ocr_text.clear();
+        self.shown_blocks.clear();
     }
 
     fn report_error(&mut self, err: String) {
@@ -789,6 +868,12 @@ impl OcrSession {
             || new.capture_box != old.capture_box
             || new.ocr_lang != old.ocr_lang
             || new.target_lang != old.target_lang;
+        if new.target_lang != old.target_lang
+            || new.ocr_lang != old.ocr_lang
+            || next.llm_model != self.cfg.llm_model
+        {
+            self.cache = TranslationCache::default();
+        }
         let record_reset = (old.record_enabled && !new.record_enabled)
             || new.record_dir != old.record_dir
             || new.record_prefix != old.record_prefix
@@ -828,13 +913,13 @@ impl OcrSession {
         if self.retry_at.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        // Adaptive polling: 140ms while settling, 220ms active, 420ms when static > 4s
+        let timing = ProbeTiming::new(self.cfg.ocr.sensitivity);
         let interval = if self.probe.pending_anchors.is_some() {
-            Duration::from_millis(140)
+            timing.settling
         } else if self.probe.is_idle_long() {
-            Duration::from_millis(420)
+            timing.idle
         } else {
-            Duration::from_millis(220)
+            timing.active
         };
         if self.last_poll.elapsed() < interval {
             return;
@@ -882,54 +967,100 @@ impl OcrSession {
         }
 
         // Stage 3: Apple Vision Neural Engine OCR
-        let ocr_out = run_apple_vision_ocr(&img, &self.cfg.ocr.ocr_lang)?;
-        self.probe.rebuild_from_ocr(&frame, &ocr_out.boxes_top_left);
+        let lines = run_apple_vision_ocr(&img, &self.cfg.ocr.ocr_lang)?;
+        let boxes: Vec<_> = lines.iter().map(|l| (l.x, l.y, l.w, l.h)).collect();
+        self.probe.rebuild_from_ocr(&frame, &boxes);
 
-        let text = ocr_out.text.trim();
-        if !is_meaningful_ocr_text(text) {
-            if !self.last_ocr_text.is_empty() {
-                self.last_ocr_text.clear();
+        let blocks = group_blocks(&lines, self.cfg.ocr.sensitivity);
+        if blocks.is_empty() {
+            if !self.shown_blocks.is_empty() {
+                self.shown_blocks.clear();
                 self.emit(OcrEvent::Cleared);
             }
             return Ok(());
         }
-        if is_same_text(&self.last_ocr_text, text) {
+        let unchanged = blocks.len() == self.shown_blocks.len()
+            && blocks
+                .iter()
+                .zip(&self.shown_blocks)
+                .all(|(new, old)| is_same_text(new, old));
+        if unchanged {
             return Ok(());
         }
 
-        // Stage 4: Direct Local MLX Translation (strict literal OCR mode)
-        let target = if self.cfg.ocr.target_lang == "auto" {
-            resolve_auto_target(&self.cfg.ocr.ocr_lang, text)
-        } else {
-            self.cfg.ocr.target_lang.as_str()
-        };
-        let dst = match translate_ocr_text(text, target, &self.cfg.llm_model).await {
-            Ok(dst) => dst,
+        // Stage 4: translate only what is new, showing known blocks and partial text right away
+        let translations = match self.translate_blocks(&blocks).await {
+            Ok(t) => t,
             Err(err) => {
-                // The translation on screen belongs to the previous text; do not leave it up.
-                self.last_ocr_text.clear();
+                // What is on screen belongs to the previous text; do not leave it up.
+                self.shown_blocks.clear();
                 self.emit(OcrEvent::Cleared);
                 return Err(err);
             }
         };
-        self.last_ocr_text = text.to_owned();
 
-        if dst.trim().is_empty() {
-            self.emit(OcrEvent::Cleared);
+        let (new_src, new_dst): (Vec<&str>, Vec<&str>) = blocks
+            .iter()
+            .zip(&translations)
+            .filter(|(src, dst)| {
+                !dst.is_empty() && !self.shown_blocks.iter().any(|old| is_same_text(old, src))
+            })
+            .map(|(src, dst)| (src.as_str(), dst.as_str()))
+            .unzip();
+        let (new_src, new_dst) = (new_src.join("\n"), new_dst.join("\n"));
+        self.shown_blocks = blocks;
+        if new_dst.is_empty() {
             return Ok(());
         }
-
-        let recorded = self.record(text, &dst).await;
-        self.emit(OcrEvent::Result {
-            src: text.to_owned(),
-            dst,
-        });
         // A failed write must not discard a good translation, so it is reported without a retry.
-        match recorded {
+        match self.record(&new_src, &new_dst).await {
             Ok(()) => self.reported_error = None,
             Err(err) => self.report_error(err),
         }
         Ok(())
+    }
+
+    /// Returns one translation per block, empty where the model found nothing to translate.
+    async fn translate_blocks(&mut self, blocks: &[String]) -> Result<Vec<String>, String> {
+        let src = blocks.join("\n");
+        let mut done: Vec<Option<String>> = blocks
+            .iter()
+            .map(|b| self.cache.get(b).map(str::to_owned))
+            .collect();
+        let show = |tx: &mpsc::Sender<OcrEvent>, done: &[Option<String>]| {
+            let dst: Vec<&str> = done
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|t| !t.is_empty())
+                .collect();
+            let _ = tx.send(OcrEvent::Result {
+                src: src.clone(),
+                dst: dst.join("\n"),
+            });
+        };
+        show(&self.event_tx, &done);
+
+        for (i, block) in blocks.iter().enumerate() {
+            if done[i].is_some() {
+                continue;
+            }
+            let target = if self.cfg.ocr.target_lang == "auto" {
+                resolve_auto_target(&self.cfg.ocr.ocr_lang, block)
+            } else {
+                self.cfg.ocr.target_lang.as_str()
+            };
+            let tx = self.event_tx.clone();
+            let translated = translate_ocr_text(block, target, &self.cfg.llm_model, &mut |partial| {
+                done[i] = Some(partial.to_owned());
+                show(&tx, &done);
+            })
+            .await?;
+            self.cache.put(block, &translated);
+            done[i] = Some(translated);
+            show(&self.event_tx, &done);
+        }
+        Ok(done.into_iter().flatten().collect())
     }
 
     async fn record(&mut self, src: &str, dst: &str) -> Result<(), String> {
@@ -952,6 +1083,13 @@ impl OcrSession {
         self.emit(OcrEvent::RecordFile(path.to_string_lossy().into_owned()));
         Ok(())
     }
+}
+
+/// Looser check above the default sensitivity: prices, times, scores and single words count too.
+fn has_some_content(text: &str) -> bool {
+    let visible = text.chars().filter(|c| !c.is_whitespace()).count();
+    let useful = text.chars().filter(|c| c.is_alphanumeric()).count();
+    useful >= 1 && useful * 2 >= visible
 }
 
 /// Filters out pure symbol/path/OCR-gibberish strings so only real text messages are translated & shown.
@@ -1031,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn slider_ends_and_middle_match_the_former_presets() {
+    fn slider_keeps_the_former_presets_and_never_gets_less_sensitive() {
         let at = |level| {
             let t = AnchorProbe::thresholds(level);
             (t.pixel_delta, (t.anchor_ratio * 100.0).round() as i32, t.dense_changed)
@@ -1039,10 +1177,76 @@ mod tests {
         assert_eq!(at(0), (24, 10, 48));
         assert_eq!(at(50), (15, 5, 24));
         assert_eq!(at(100), (10, 3, 12));
-        for level in 0..100 {
+        for level in 0..OCR_SENSITIVITY_MAX {
             let (a, b) = (at(level), at(level + 1));
             assert!(b.0 <= a.0 && b.1 <= a.1 && b.2 <= a.2);
         }
+    }
+
+    fn line(text: &str, x: f32, y: f32, w: f32, h: f32) -> BridgeOcrLine {
+        BridgeOcrLine { text: text.to_owned(), x, y, w, h }
+    }
+
+    #[test]
+    fn wrapped_lines_form_one_block_and_separate_texts_do_not() {
+        let blocks = group_blocks(&[
+            line("Window title", 0.02, 0.02, 0.20, 0.04),
+            line("Hello there my", 0.05, 0.20, 0.40, 0.05),
+            line("Sidebar item", 0.70, 0.20, 0.20, 0.05),
+            line("old friend", 0.05, 0.27, 0.25, 0.05),
+            line("A centered subtitle that wraps", 0.20, 0.80, 0.60, 0.06),
+            line("onto two lines", 0.35, 0.88, 0.30, 0.06),
+        ], 100);
+        assert_eq!(
+            blocks,
+            [
+                "Window title",
+                "Hello there my\nold friend",
+                "Sidebar item",
+                "A centered subtitle that wraps\nonto two lines",
+            ]
+        );
+    }
+
+    #[test]
+    fn long_lists_split_and_noise_blocks_are_dropped() {
+        let mut lines: Vec<_> = (0..7)
+            .map(|i| line(&format!("message number {i}"), 0.1, 0.1 * i as f32, 0.5, 0.07))
+            .collect();
+        lines.push(line("--- ///", 0.1, 0.95, 0.1, 0.03));
+        let blocks = group_blocks(&lines, 100);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].lines().count(), MAX_BLOCK_LINES);
+    }
+
+    #[test]
+    fn short_and_numeric_text_appears_only_above_the_default() {
+        let lines = [line("$45.99", 0.1, 0.1, 0.1, 0.05), line("--- ///", 0.6, 0.5, 0.1, 0.05)];
+        assert!(group_blocks(&lines, OCR_SENSITIVITY_DEFAULT).is_empty());
+        assert_eq!(group_blocks(&lines, OCR_SENSITIVITY_DEFAULT + 1), ["$45.99"]);
+    }
+
+    #[test]
+    fn cache_reuses_translations_despite_ocr_jitter() {
+        let mut cache = TranslationCache::default();
+        cache.put("Welcome back to the channel, everyone", "환영합니다");
+        assert_eq!(cache.get("Welcome back to the channel everyone"), Some("환영합니다"));
+        assert_eq!(cache.get("Welcome back to the show, everyone"), None);
+        for i in 0..TranslationCache::CAPACITY {
+            cache.put(&format!("line {i}"), "x");
+        }
+        assert_eq!(cache.0.len(), TranslationCache::CAPACITY);
+        assert_eq!(cache.get("Welcome back to the channel, everyone"), None);
+    }
+
+    #[test]
+    fn higher_sensitivity_polls_faster() {
+        assert_eq!(ProbeTiming::new(0), ProbeTiming::new(50));
+        let (default, max) = (ProbeTiming::new(100), ProbeTiming::new(OCR_SENSITIVITY_MAX));
+        assert_eq!(ProbeTiming::new(50).idle, Duration::from_millis(420));
+        assert_eq!(default.idle, Duration::from_millis(160));
+        assert!(max.idle < default.idle && max.settling < default.settling);
+        assert!(max.dense_interval < default.dense_interval);
     }
 
     #[test]
@@ -1076,7 +1280,7 @@ mod tests {
 
         let mut probe = AnchorProbe::default();
         probe.rebuild_from_ocr(&blank, &[]);
-        probe.last_ocr_at = Some(Instant::now() - DENSE_OCR_INTERVAL);
+        probe.last_ocr_at = Some(Instant::now() - ProbeTiming::new(50).dense_interval);
         assert_eq!(probe.evaluate(&blank, 50), ProbeDecision::Unchanged);
         assert_eq!(probe.evaluate(&text, 50), ProbeDecision::Changing);
         assert_eq!(probe.evaluate(&text, 50), ProbeDecision::ReadyForOcr);
