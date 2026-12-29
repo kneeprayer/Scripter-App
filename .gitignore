@@ -2,3 +2,4 @@
 /Scripter.app
 .DS_Store
 *.log
+/dist

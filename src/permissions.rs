@@ -47,6 +47,8 @@ pub enum MicAuthStatus {
 pub struct PermissionSnapshot {
     pub screen_capture: bool,
     pub microphone: MicAuthStatus,
+    /// True once system audio really came through; false means unknown, not denied.
+    pub system_audio_heard: bool,
     pub accessibility: bool,
 }
 
@@ -110,6 +112,7 @@ pub fn check_permissions() -> PermissionSnapshot {
     PermissionSnapshot {
         screen_capture: has_screen_capture_access(),
         microphone: microphone_auth_status(),
+        system_audio_heard: crate::loopback::system_audio_heard(),
         accessibility: has_accessibility_access(),
     }
 }
@@ -379,7 +382,7 @@ impl PermissionsWindow {
                 "会議や動画の再生音をループバック取得してリアルタイム音声認識・翻訳に使用します。",
                 "Used to capture PC playback audio (meetings, videos) for live speech captions.",
             ),
-            None, // macOS has no API to query System Audio Recording consent
+            snap.system_audio_heard.then_some(true), // None: nothing heard yet, consent unknown
             true,
             l,
             move || {
@@ -429,7 +432,7 @@ impl PermissionsWindow {
             ),
             tr(
                 l,
-                "다른 앱 사용 중에도 ⌘⇧O / ⌘⇧L / ⌘⇧K 전역 단축키를 안정적으로 감지합니다.",
+                "다른 앱 사용 중에도 ⌘⇧O / ⌘⇧L / ⌘⇧K 전역 단축키를 감지합니다.",
                 "他アプリ使用中でも ⌘⇧O / ⌘⇧L / ⌘⇧K ショートカットを安定動作させます。",
                 "Ensures global shortcuts (⌘⇧O / ⌘⇧L / ⌘⇧K) work across all apps.",
             ),
@@ -467,17 +470,13 @@ impl PermissionsWindow {
             false,
         );
         tip_lbl.setFrame(CGRect::new(CGPoint::new(12.0, 7.0), CGSize::new(528.0, 32.0)));
+        wrap_lines(&tip_lbl);
         tip_card.addSubview(&tip_lbl);
         self.content.addSubview(&tip_card);
 
         // Bottom live auto-check status + Close button
         let status_txt = if !snap.missing_essential() {
-            tr(
-                l,
-                "✓ 필수 권한이 모두 허용되었습니다.",
-                "✓ 必須権限はすべて許可されています。",
-                "✓ All essential permissions are granted.",
-            )
+            granted_status_text(l, snap.system_audio_heard)
         } else {
             tr(
                 l,
@@ -535,12 +534,13 @@ impl PermissionsWindow {
 
         let sub_lbl = make_label(self.mtm, subtitle, 11.2, false, true);
         sub_lbl.setFrame(CGRect::new(CGPoint::new(14.0, 31.0), CGSize::new(392.0, 34.0)));
+        wrap_lines(&sub_lbl);
         card.addSubview(&sub_lbl);
 
         let known = granted.is_some();
         let granted = granted == Some(true);
         let badge_txt = if !known {
-            tr(l, "직접 확인 필요", "要確認", "Check Manually")
+            tr(l, "소리 재생 시 확인", "音の再生で確認", "Play audio to test")
         } else if granted {
             tr(l, "✓ 허용됨", "✓ 許可済み", "✓ Granted")
         } else if required {
@@ -615,6 +615,35 @@ pub fn confirm_restart_after_permissions(mtm: MainThreadMarker, l: UiLang) -> bo
 
     let resp = alert.runModal();
     resp == NSAlertFirstButtonReturn
+}
+
+/// Lets a label use its full frame height instead of clipping after the first line.
+pub fn wrap_lines(label: &NSTextField) {
+    label.setUsesSingleLineMode(false);
+    unsafe {
+        let cell: Retained<NSObject> = msg_send![label, cell];
+        let _: () = msg_send![&*cell, setWraps: true];
+    }
+}
+
+/// Bottom line once Screen Recording and Microphone are granted. System audio consent cannot be
+/// queried, so it is only included after sound really came through.
+pub fn granted_status_text(l: UiLang, system_audio_heard: bool) -> &'static str {
+    if system_audio_heard {
+        tr(
+            l,
+            "✓ 필수 권한이 모두 허용되었습니다.",
+            "✓ 必須権限はすべて許可されています。",
+            "✓ All essential permissions are granted.",
+        )
+    } else {
+        tr(
+            l,
+            "✓ 화면 녹음 · 마이크 허용됨 (시스템 오디오는 미확인)",
+            "✓ 画面収録・マイク許可済み（システム音声は未確認）",
+            "✓ Screen & mic granted (system audio not verified yet)",
+        )
+    }
 }
 
 fn make_label(

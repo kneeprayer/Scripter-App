@@ -23,8 +23,8 @@ use crate::i18n::{
 };
 use crate::macos_helpers::{hex_from_ns_color, ns_color_hex, selected_screen_frame};
 use crate::permissions::{
-    MicAuthStatus, check_permissions, microphone_auth_status, open_privacy_pane,
-    request_microphone_access_once, request_screen_capture_access_once,
+    MicAuthStatus, check_permissions, granted_status_text, microphone_auth_status,
+    open_privacy_pane, request_microphone_access_once, request_screen_capture_access_once, wrap_lines,
 };
 use crate::prefs::{
     BG_PRESETS, FONT_CHOICES, OCR_SENSITIVITY_DEFAULT, RECORD_DATETIME_PRESETS,
@@ -1987,12 +1987,13 @@ impl SettingsWindow {
 
             let sub_lbl = make_label(self.mtm, subtitle, 11.2, false, true);
             sub_lbl.setFrame(CGRect::new(CGPoint::new(14.0, 31.0), CGSize::new(text_w, 34.0)));
+            wrap_lines(&sub_lbl);
             card.addSubview(&sub_lbl);
 
             let known = granted.is_some();
         let granted = granted == Some(true);
         let badge_txt = if !known {
-            tr(l, "직접 확인 필요", "要確認", "Check Manually")
+            tr(l, "소리 재생 시 확인", "音の再生で確認", "Play audio to test")
         } else if granted {
                 tr(l, "✓ 허용됨", "✓ 許可済み", "✓ Granted")
             } else if required {
@@ -2074,7 +2075,7 @@ impl SettingsWindow {
                 "会議や動画の再生音をループバック取得してリアルタイム音声認識・翻訳に使用します。",
                 "Used to capture PC playback audio (meetings, videos) for live speech captions.",
             ),
-            None, // macOS has no API to query System Audio Recording consent
+            snap.system_audio_heard.then_some(true), // None: nothing heard yet, consent unknown
             true,
             Box::new(|| {
                 std::thread::spawn(|| {
@@ -2122,7 +2123,7 @@ impl SettingsWindow {
             ),
             tr(
                 l,
-                "다른 앱 사용 중에도 ⌘⇧O / ⌘⇧L / ⌘⇧K 전역 단축키를 안정적으로 감지합니다.",
+                "다른 앱 사용 중에도 ⌘⇧O / ⌘⇧L / ⌘⇧K 전역 단축키를 감지합니다.",
                 "他アプリ使用中でも ⌘⇧O / ⌘⇧L / ⌘⇧K ショートカットを安定動作させます。",
                 "Ensures global shortcuts (⌘⇧O / ⌘⇧L / ⌘⇧K) work across all apps.",
             ),
@@ -2163,17 +2164,13 @@ impl SettingsWindow {
             CGPoint::new(12.0, 7.0),
             CGSize::new(card_w - 24.0, 32.0),
         ));
+        wrap_lines(&tip_lbl);
         tip_card.addSubview(&tip_lbl);
         doc.addSubview(&tip_card);
 
         // Bottom live status + restart button
         let status_txt = if !snap.missing_essential() {
-            tr(
-                l,
-                "✓ 필수 권한이 모두 허용되었습니다.",
-                "✓ 必須権限はすべて許可されています。",
-                "✓ All essential permissions are granted.",
-            )
+            granted_status_text(l, snap.system_audio_heard)
         } else {
             tr(
                 l,

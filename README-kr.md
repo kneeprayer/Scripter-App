@@ -58,9 +58,9 @@ cd Scripter-App
 # 바로 실행
 open ./Scripter.app
 
-# (선택) /Applications 로 복사해 사용
-cp -R ./Scripter.app /Applications/
-open /Applications/Scripter.app
+# (선택) 설치 파일(dist/Scripter-<버전>.pkg)을 만들어 /Applications 에 설치
+./build-installer.sh
+open dist/Scripter-*.pkg
 ```
 
 ### 3. 테스트 실행

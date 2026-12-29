@@ -1004,8 +1004,10 @@ impl Controller {
         if self.last_perm_check.borrow().elapsed() >= Duration::from_millis(800) {
             *self.last_perm_check.borrow_mut() = Instant::now();
             self.follow_display_changes();
-            if self.permissions_win.is_visible()
-                || self.settings.is_permissions_tab_active()
+            let badges_visible =
+                self.permissions_win.is_visible() || self.settings.is_permissions_tab_active();
+            loopback::listen_for_system_audio(badges_visible);
+            if badges_visible
                 || self.last_perm_snap.borrow().missing_essential()
             {
                 self.poll_permissions_state();

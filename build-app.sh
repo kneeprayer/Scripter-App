@@ -5,7 +5,7 @@ cd "$here"
 
 cargo build --release
 
-app="$here/Scripter.app"
+app="${SCRIPTER_APP_OUT:-$here/Scripter.app}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
@@ -52,6 +52,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 
 SIGN_KC="$HOME/Library/Keychains/scripter-signing.keychain-db"
 # The signing keychain's random password is kept in the login keychain, never in this file.

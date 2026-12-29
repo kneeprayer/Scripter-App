@@ -58,9 +58,9 @@ cd Scripter-App
 # そのまま起動
 open ./Scripter.app
 
-# （任意）/Applications へコピーして利用
-cp -R ./Scripter.app /Applications/
-open /Applications/Scripter.app
+# （任意）インストーラ（dist/Scripter-<バージョン>.pkg）を作成して /Applications へ導入
+./build-installer.sh
+open dist/Scripter-*.pkg
 ```
 
 ### 3. ユニットテストの実行
