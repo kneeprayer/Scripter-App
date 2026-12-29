@@ -17,6 +17,9 @@ pub enum HotkeyAction {
     CycleStt,
     CycleTarget,
     ToggleEdit,
+    ToggleOcr,
+    EditOcrCapture,
+    ToggleFloating,
 }
 
 pub struct HotkeyManager {
@@ -53,6 +56,9 @@ impl HotkeyManager {
             (prefs.cycle_stt.as_str(), HotkeyAction::CycleStt),
             (prefs.cycle_target.as_str(), HotkeyAction::CycleTarget),
             ("CmdOrCtrl+Shift+E", HotkeyAction::ToggleEdit),
+            (prefs.toggle_ocr.as_str(), HotkeyAction::ToggleOcr),
+            (prefs.edit_ocr_capture.as_str(), HotkeyAction::EditOcrCapture),
+            (prefs.toggle_floating.as_str(), HotkeyAction::ToggleFloating),
         ];
 
         for (accel, action) in specs {

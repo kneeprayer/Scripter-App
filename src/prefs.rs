@@ -4,6 +4,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Speech detection threshold in 1/1000 RMS. Lower picks up quieter speech, higher ignores more noise.
+pub const VAD_THRESHOLD_MIN: u8 = 5;
+pub const VAD_THRESHOLD_MAX: u8 = 40;
+pub const VAD_THRESHOLD_DEFAULT: u8 = 14;
+
+pub const OCR_SENSITIVITY_DEFAULT: u8 = 100;
+pub const OCR_SENSITIVITY_MAX: u8 = 200;
+
 pub const LANG_ORDER: [&str; 4] = ["auto", "ko", "ja", "en"];
 
 pub const FONT_CHOICES: [(&str, &str); 7] = [
@@ -82,6 +90,124 @@ impl Default for CaptionBoxes {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct OcrPrefs {
+    pub enabled: bool,
+    pub ocr_lang: String,
+    pub target_lang: String,
+    pub capture_monitor: usize,
+    pub display_monitor: usize,
+    /// Default false: show translation only. When true, show source + translation.
+    pub show_source: bool,
+    pub show_capture_border: bool,
+    pub border_color: String,
+    pub border_opacity: u8,
+    /// 0 (large text changes only) ..= `OCR_SENSITIVITY_MAX` (fastest, also short and numeric text)
+    #[serde(deserialize_with = "deserialize_ocr_sensitivity")]
+    pub sensitivity: u8,
+    pub capture_box: BoxRectPct,
+    pub display_box: BoxRectPct,
+    pub font: String,
+    pub font_size: u16,
+    pub text_color: String,
+    pub bg_color: String,
+    pub bg_opacity: u8,
+    pub max_lines: u8,
+    pub record_enabled: bool,
+    pub record_include_source: bool,
+    pub record_dir: String,
+    pub record_prefix: String,
+    pub record_datetime_format: String,
+    pub record_file_format: String,
+}
+
+/// Also accepts the `"low"` / `"medium"` / `"high"` names saved before this became a slider.
+fn deserialize_ocr_sensitivity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Level(u8),
+        Name(String),
+    }
+    Ok(match Saved::deserialize(d)? {
+        Saved::Level(v) => v.min(OCR_SENSITIVITY_MAX),
+        Saved::Name(name) => match name.as_str() {
+            "low" => 0,
+            "high" => 100,
+            _ => OCR_SENSITIVITY_DEFAULT,
+        },
+    })
+}
+
+impl Default for OcrPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ocr_lang: "auto".to_owned(),
+            target_lang: "auto".to_owned(),
+            capture_monitor: 0,
+            display_monitor: 0,
+            show_source: false,
+            show_capture_border: true,
+            border_color: "#06b6d4".to_owned(),
+            border_opacity: 30,
+            sensitivity: OCR_SENSITIVITY_DEFAULT,
+            capture_box: BoxRectPct {
+                left: 20.0,
+                top: 66.0,
+                width: 60.0,
+                height: 20.0,
+            },
+            display_box: BoxRectPct {
+                left: 10.0,
+                top: 76.0,
+                width: 80.0,
+                height: 16.0,
+            },
+            font: "system".to_owned(),
+            font_size: 20,
+            text_color: "#76d6ff".to_owned(),
+            bg_color: "#000000".to_owned(),
+            bg_opacity: 30,
+            max_lines: 8,
+            record_enabled: false,
+            record_include_source: true,
+            record_dir: default_downloads_dir().to_string_lossy().into_owned(),
+            record_prefix: "Scripter_OCR".to_owned(),
+            record_datetime_format: "YYYY-MM-DD_HH-mm-ss".to_owned(),
+            record_file_format: "md".to_owned(),
+        }
+    }
+}
+
+pub const RECORD_FILE_FORMATS: &[(&str, &str)] = &[
+    ("md", "Markdown (.md)"),
+    ("txt", "Text (.txt)"),
+    ("csv", "CSV (.csv)"),
+];
+
+pub const RECORD_DATETIME_PRESETS: &[&str] = &[
+    "YYYY-MM-DD_HH-mm-ss",
+    "YYYYMMDD_HHmmss",
+    "YYYY-MM-DD_HH-mm",
+    "YYYY-MM-DD",
+    "YYYYMMDD",
+    "HH-mm-ss",
+];
+
+impl OcrPrefs {
+    pub fn display_preset(name: &str) -> BoxRectPct {
+        match name {
+            "top" => BoxRectPct { left: 10.0, top: 6.0, width: 80.0, height: 16.0 },
+            "center" => BoxRectPct { left: 12.0, top: 42.0, width: 76.0, height: 16.0 },
+            "left" => BoxRectPct { left: 3.0, top: 24.0, width: 34.0, height: 42.0 },
+            "right" => BoxRectPct { left: 63.0, top: 24.0, width: 34.0, height: 42.0 },
+            _ => BoxRectPct { left: 10.0, top: 76.0, width: 80.0, height: 16.0 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ShortcutPrefs {
     pub toggle_mic: String,
     pub clear: String,
@@ -90,6 +216,9 @@ pub struct ShortcutPrefs {
     pub toggle_record: String,
     pub cycle_stt: String,
     pub cycle_target: String,
+    pub toggle_ocr: String,
+    pub edit_ocr_capture: String,
+    pub toggle_floating: String,
 }
 
 impl Default for ShortcutPrefs {
@@ -102,6 +231,9 @@ impl Default for ShortcutPrefs {
             toggle_record: "CmdOrCtrl+Shift+R".to_owned(),
             cycle_stt: "CmdOrCtrl+Shift+S".to_owned(),
             cycle_target: "CmdOrCtrl+Shift+D".to_owned(),
+            toggle_ocr: "CmdOrCtrl+Shift+O".to_owned(),
+            edit_ocr_capture: "CmdOrCtrl+Shift+A".to_owned(),
+            toggle_floating: "CmdOrCtrl+Shift+F".to_owned(),
         }
     }
 }
@@ -118,6 +250,7 @@ pub struct Prefs {
     pub audio_source: String,
     pub loopback_device: String,
     pub mic_name: String,
+    pub vad_threshold: u8,
     pub floating: bool,
     pub always_on_top: bool,
     pub click_through: bool,
@@ -125,6 +258,10 @@ pub struct Prefs {
     pub bg_color: String,
     pub floating_opacity: u8,
     pub caption_opacity: u8,
+    /// Show subtle corner-bracket borders around speech/translation caption boxes (default: false = "표시 안하기" checked).
+    pub caption_border_enabled: bool,
+    pub caption_border_color: String,
+    pub caption_border_opacity: u8,
     pub src_font: String,
     pub src_size: u16,
     pub src_color: String,
@@ -137,8 +274,12 @@ pub struct Prefs {
     pub record_enabled: bool,
     pub record_translation: bool,
     pub record_dir: String,
+    pub record_prefix: String,
+    pub record_datetime_format: String,
+    pub record_file_format: String,
     pub shortcuts: ShortcutPrefs,
     pub boxes: CaptionBoxes,
+    pub ocr: OcrPrefs,
 }
 
 impl Default for Prefs {
@@ -153,6 +294,7 @@ impl Default for Prefs {
             audio_source: "loopback".to_owned(),
             loopback_device: "system".to_owned(),
             mic_name: String::new(),
+            vad_threshold: VAD_THRESHOLD_DEFAULT,
             floating: true,
             always_on_top: true,
             click_through: true,
@@ -160,6 +302,9 @@ impl Default for Prefs {
             bg_color: "#000000".to_owned(),
             floating_opacity: 0,
             caption_opacity: 20,
+            caption_border_enabled: false,
+            caption_border_color: "#38bdf8".to_owned(),
+            caption_border_opacity: 30,
             src_font: "system".to_owned(),
             src_size: 28,
             src_color: "#ffffff".to_owned(),
@@ -172,8 +317,12 @@ impl Default for Prefs {
             record_enabled: false,
             record_translation: true,
             record_dir: default_downloads_dir().to_string_lossy().into_owned(),
+            record_prefix: "Scripter".to_owned(),
+            record_datetime_format: "YYYY-MM-DD_HH-mm-ss".to_owned(),
+            record_file_format: "md".to_owned(),
             shortcuts: ShortcutPrefs::default(),
             boxes: CaptionBoxes::default(),
+            ocr: OcrPrefs::default(),
         }
     }
 }
@@ -202,12 +351,31 @@ pub fn load_prefs() -> Prefs {
     let mut prefs: Prefs = serde_json::from_str(&raw).unwrap_or_default();
     prefs.floating_opacity = prefs.floating_opacity.min(100);
     prefs.caption_opacity = prefs.caption_opacity.min(100);
+    prefs.caption_border_opacity = prefs.caption_border_opacity.min(100);
+    if prefs.caption_border_color.trim().is_empty() {
+        prefs.caption_border_color = "#38bdf8".to_owned();
+    }
+    prefs.vad_threshold = prefs
+        .vad_threshold
+        .clamp(VAD_THRESHOLD_MIN, VAD_THRESHOLD_MAX);
     prefs.src_size = prefs.src_size.clamp(14, 72);
     prefs.dst_size = prefs.dst_size.clamp(12, 64);
     prefs.src_max_lines = prefs.src_max_lines.clamp(1, 6);
     prefs.dst_max_lines = prefs.dst_max_lines.clamp(1, 6);
     prefs.boxes.src = prefs.boxes.src.clamp();
     prefs.boxes.dst = prefs.boxes.dst.clamp();
+    prefs.ocr.capture_box = prefs.ocr.capture_box.clamp();
+    prefs.ocr.display_box = prefs.ocr.display_box.clamp();
+    prefs.ocr.font_size = prefs.ocr.font_size.clamp(12, 64);
+    prefs.ocr.bg_opacity = prefs.ocr.bg_opacity.min(100);
+    if prefs.ocr.bg_color.trim().is_empty() {
+        prefs.ocr.bg_color = "#000000".to_owned();
+    }
+    prefs.ocr.max_lines = prefs.ocr.max_lines.clamp(1, 12);
+    prefs.ocr.border_opacity = prefs.ocr.border_opacity.min(100);
+    if prefs.ocr.border_color.trim().is_empty() {
+        prefs.ocr.border_color = "#06b6d4".to_owned();
+    }
     prefs
 }
 
@@ -253,8 +421,8 @@ pub fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
     } else {
         clean.to_owned()
     };
-    if expanded.len() >= 6
-        && let Ok(v) = u32::from_str_radix(&expanded[..6], 16)
+    if let Some(rgb) = expanded.get(..6)
+        && let Ok(v) = u32::from_str_radix(rgb, 16)
     {
         let r = ((v >> 16) & 0xff) as f64 / 255.0;
         let g = ((v >> 8) & 0xff) as f64 / 255.0;
@@ -280,6 +448,27 @@ mod tests {
         assert_eq!(parse_hex_rgb("#ffffff"), (1.0, 1.0, 1.0));
         assert_eq!(parse_hex_rgb("#000000"), (0.0, 0.0, 0.0));
         assert_eq!(format_hex_rgb(1.0, 0.0, 0.5), "#ff0080");
+        // Hand-edited prefs.json must not panic on a non-ASCII value
+        assert_eq!(parse_hex_rgb("a가나"), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn prefs_without_vad_threshold_get_the_default() {
+        let prefs: Prefs = serde_json::from_str(r#"{"stt_lang":"ko"}"#).unwrap();
+        assert_eq!(prefs.stt_lang, "ko");
+        assert_eq!(prefs.vad_threshold, VAD_THRESHOLD_DEFAULT);
+    }
+
+    #[test]
+    fn ocr_sensitivity_reads_old_names_and_new_levels() {
+        for (saved, level) in [("\"low\"", 0), ("\"medium\"", 100), ("\"high\"", 100), ("73", 73), ("250", 200)] {
+            let json = format!(r#"{{"stt_lang":"ko","ocr":{{"sensitivity":{saved}}}}}"#);
+            let prefs: Prefs = serde_json::from_str(&json).unwrap();
+            assert_eq!((prefs.ocr.sensitivity, prefs.stt_lang.as_str()), (level, "ko"));
+        }
+        let round_trip: Prefs =
+            serde_json::from_str(&serde_json::to_string(&Prefs::default()).unwrap()).unwrap();
+        assert_eq!(round_trip.ocr.sensitivity, OCR_SENSITIVITY_DEFAULT);
     }
 
     #[test]

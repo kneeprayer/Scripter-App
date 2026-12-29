@@ -58,9 +58,9 @@ This builds the release binary, packages `Scripter.icns` and `Info.plist`, and a
 # Run directly
 open ./Scripter.app
 
-# (Optional) Install into /Applications
-cp -R ./Scripter.app /Applications/
-open /Applications/Scripter.app
+# (Optional) Build an installer (dist/Scripter-<version>.pkg) and open it
+./build-installer.sh
+open dist/Scripter-*.pkg
 ```
 
 ### 3. Run Unit Tests

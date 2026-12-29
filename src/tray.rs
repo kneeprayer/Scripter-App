@@ -1,14 +1,15 @@
 //! Native macOS Status Bar icon (Bar Concept 1: Classic CC Box) + frosted-glass popover menu & submenu.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath, NSColor, NSEvent,
-    NSEventMask, NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSPanel, NSScreen, NSStatusBar,
-    NSStatusItem, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSEventMask, NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSPanel, NSScreen, NSScrollView,
+    NSStatusBar, NSStatusItem, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSVariableStatusItemLength,
 };
@@ -18,8 +19,7 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use crate::app_state::{AppAction, AppState};
 use crate::autostart;
 use crate::i18n::{
-    UiLang, audio_source_label, loopback_device_display, position_preset_menu_label,
-    stt_lang_label, target_lang_label, tr,
+    UiLang, audio_source_label, loopback_device_display, stt_lang_label, target_lang_label, tr,
 };
 use crate::macos_helpers::{is_macos_dark_mode, make_attributed_string, ns_image_from_png_bytes};
 use crate::prefs::format_shortcut_display;
@@ -45,9 +45,8 @@ const POPOVER_LEVEL: isize = 101; // Above floating windows and status bar
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmenuKind {
     Stt,
-    Translate,
+    Ocr,
     Floating,
-    Layout,
 }
 
 #[derive(Clone)]
@@ -113,8 +112,8 @@ struct MenuListState {
     active_sub: Option<SubmenuKind>,
     sub_opens_left: bool,
     is_submenu: bool,
-    on_click: Option<Box<dyn Fn(AppAction, bool)>>,
-    on_hover: Option<Box<dyn Fn(Option<usize>, Option<SubmenuKind>, f64)>>,
+    on_click: Option<Rc<dyn Fn(AppAction, bool)>>,
+    on_hover: Option<Rc<dyn Fn(Option<usize>, Option<SubmenuKind>, f64)>>,
 }
 
 pub struct MenuListViewIvars {
@@ -320,8 +319,8 @@ define_class!(
             if hover_update.0 {
                 self.setNeedsDisplay(true);
             }
-            let st = self.ivars().inner.borrow();
-            if let Some(ref cb) = st.on_hover {
+            let cb = self.ivars().inner.borrow().on_hover.clone();
+            if let Some(cb) = cb {
                 cb(hover_update.1, hover_update.2, hover_update.3);
             }
         }
@@ -353,8 +352,8 @@ define_class!(
                 })
             };
             if let Some((action, close_after)) = clicked {
-                let st = self.ivars().inner.borrow();
-                if let Some(ref cb) = st.on_click {
+                let cb = self.ivars().inner.borrow().on_click.clone();
+                if let Some(cb) = cb {
                     cb(action, close_after);
                 }
             }
@@ -411,7 +410,7 @@ impl MenuListView {
 // ---------------------------------------------------------------------------
 
 pub struct TrayTargetIvars {
-    on_toggle: RefCell<Option<Box<dyn Fn()>>>,
+    on_toggle: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 define_class!(
@@ -425,8 +424,8 @@ define_class!(
     impl TrayClickTarget {
         #[unsafe(method(handleStatusClick:))]
         fn handle_status_click(&self, _sender: Option<&NSObject>) {
-            let cb = self.ivars().on_toggle.borrow();
-            if let Some(ref f) = *cb {
+            let cb = self.ivars().on_toggle.borrow().clone();
+            if let Some(f) = cb {
                 f();
             }
         }
@@ -436,7 +435,7 @@ define_class!(
 impl TrayClickTarget {
     fn new(mtm: MainThreadMarker, on_toggle: impl Fn() + 'static) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TrayTargetIvars {
-            on_toggle: RefCell::new(Some(Box::new(on_toggle))),
+            on_toggle: RefCell::new(Some(Rc::new(on_toggle))),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -451,7 +450,7 @@ fn make_glass_panel(
     width: f64,
     height: f64,
     is_submenu: bool,
-) -> (Retained<NSPanel>, Retained<MenuListView>) {
+) -> (Retained<NSPanel>, Retained<MenuListView>, Option<Retained<NSScrollView>>) {
     let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -488,9 +487,20 @@ fn make_glass_panel(
     }
 
     let list_view = MenuListView::new(mtm, rect, is_submenu);
-    vfx.addSubview(&list_view);
+    let scroll_opt = if is_submenu {
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect);
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDocumentView(Some(&list_view));
+        vfx.addSubview(&scroll);
+        Some(scroll)
+    } else {
+        vfx.addSubview(&list_view);
+        None
+    };
     panel.setContentView(Some(&vfx));
-    (panel, list_view)
+    (panel, list_view, scroll_opt)
 }
 
 // ---------------------------------------------------------------------------
@@ -504,6 +514,7 @@ pub struct TrayController {
     main_panel: Retained<NSPanel>,
     main_view: Retained<MenuListView>,
     sub_panel: Retained<NSPanel>,
+    sub_scroll: Option<Retained<NSScrollView>>,
     sub_view: Retained<MenuListView>,
     menu_open: RefCell<bool>,
     active_sub: RefCell<Option<SubmenuKind>>,
@@ -535,18 +546,18 @@ impl TrayController {
             }
         }
 
-        let (main_panel, main_view) = make_glass_panel(mtm, MAIN_MENU_W, 360.0, false);
-        let (sub_panel, sub_view) = make_glass_panel(mtm, SUB_MENU_W, 240.0, true);
+        let (main_panel, main_view, _) = make_glass_panel(mtm, MAIN_MENU_W, 360.0, false);
+        let (sub_panel, sub_view, sub_scroll) = make_glass_panel(mtm, SUB_MENU_W, 240.0, true);
 
         let on_act_main = on_action.clone();
-        main_view.ivars().inner.borrow_mut().on_click = Some(Box::new(move |act, close| {
+        main_view.ivars().inner.borrow_mut().on_click = Some(Rc::new(move |act, close| {
             on_act_main(act, close);
         }));
-        main_view.ivars().inner.borrow_mut().on_hover = Some(Box::new(move |_idx, sub, row_y| {
+        main_view.ivars().inner.borrow_mut().on_hover = Some(Rc::new(move |_idx, sub, row_y| {
             on_hover_main(sub, row_y);
         }));
 
-        sub_view.ivars().inner.borrow_mut().on_click = Some(Box::new(move |act, close| {
+        sub_view.ivars().inner.borrow_mut().on_click = Some(Rc::new(move |act, close| {
             on_action(act, close);
         }));
 
@@ -595,6 +606,7 @@ impl TrayController {
             main_panel,
             main_view,
             sub_panel,
+            sub_scroll,
             sub_view,
             menu_open: RefCell::new(false),
             active_sub: RefCell::new(None),
@@ -751,7 +763,8 @@ impl TrayController {
         let entries = build_sub_entries(sub_kind, state);
         let (_, screen_f) = self.status_button_geometry();
         let max_h = (screen_f.size.height - 64.0).max(320.0);
-        let h = menu_total_height(&entries).min(max_h);
+        let total_h = menu_total_height(&entries);
+        let h = total_h.min(max_h);
 
         let main_f = self.main_panel.frame();
         let opens_left = *self.sub_opens_left.borrow();
@@ -776,7 +789,13 @@ impl TrayController {
         if let Some(cv) = self.sub_panel.contentView() {
             cv.setFrame(content_rect);
         }
-        self.sub_view.setFrame(content_rect);
+        if let Some(ref scroll) = self.sub_scroll {
+            scroll.setFrame(content_rect);
+        }
+        self.sub_view.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(SUB_MENU_W, total_h),
+        ));
         self.sub_view.set_entries(entries, None, opens_left);
         self.sub_panel.orderFrontRegardless();
     }
@@ -785,7 +804,8 @@ impl TrayController {
         let entries = build_sub_entries(kind, state);
         let (_, screen_f) = self.status_button_geometry();
         let max_h = (screen_f.size.height - 64.0).max(320.0);
-        let h = menu_total_height(&entries).min(max_h);
+        let total_h = menu_total_height(&entries);
+        let h = total_h.min(max_h);
         let mut f = self.sub_panel.frame();
         let top = f.origin.y + f.size.height;
         f.size.height = h;
@@ -795,7 +815,13 @@ impl TrayController {
         if let Some(cv) = self.sub_panel.contentView() {
             cv.setFrame(content_rect);
         }
-        self.sub_view.setFrame(content_rect);
+        if let Some(ref scroll) = self.sub_scroll {
+            scroll.setFrame(content_rect);
+        }
+        self.sub_view.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(SUB_MENU_W, total_h),
+        ));
         self.sub_view
             .set_entries(entries, None, *self.sub_opens_left.borrow());
     }
@@ -841,31 +867,13 @@ fn build_main_entries(st: &AppState) -> Vec<MenuEntry> {
             action: AppAction::ToggleMic,
         },
         MenuEntry::Item {
-            label: tr(l, "번역", "翻訳", "Translation").to_owned(),
-            checked: Some(st.prefs.translate_enabled),
-            shortcut: format_shortcut_display(&sc.toggle_translate),
-            submenu: Some(SubmenuKind::Translate),
+            label: tr(l, "화면 OCR 번역", "画面OCR翻訳", "Screen OCR Translate").to_owned(),
+            checked: Some(st.prefs.ocr.enabled),
+            shortcut: format_shortcut_display(&sc.toggle_ocr),
+            submenu: Some(SubmenuKind::Ocr),
             danger: false,
             close_after: false,
-            action: AppAction::ToggleTranslate,
-        },
-        MenuEntry::Item {
-            label: tr(l, "자막 보이기", "字幕を表示", "Show Captions").to_owned(),
-            checked: Some(!st.prefs.hide_subtitles),
-            shortcut: format_shortcut_display(&sc.toggle_hide),
-            submenu: None,
-            danger: false,
-            close_after: false,
-            action: AppAction::ToggleHide,
-        },
-        MenuEntry::Item {
-            label: tr(l, "녹취록 작성", "文字起こし記録", "Record Transcript").to_owned(),
-            checked: Some(st.prefs.record_enabled),
-            shortcut: format_shortcut_display(&sc.toggle_record),
-            submenu: None,
-            danger: false,
-            close_after: false,
-            action: AppAction::ToggleRecord,
+            action: AppAction::ToggleOcr,
         },
         MenuEntry::Item {
             label: tr(l, "출력된 자막 지우기", "表示中の字幕を消去", "Clear Captions").to_owned(),
@@ -886,7 +894,7 @@ fn build_main_entries(st: &AppState) -> Vec<MenuEntry> {
             )
             .to_owned(),
             checked: Some(st.prefs.floating),
-            shortcut: String::new(),
+            shortcut: format_shortcut_display(&sc.toggle_floating),
             submenu: Some(SubmenuKind::Floating),
             danger: false,
             close_after: false,
@@ -902,15 +910,6 @@ fn build_main_entries(st: &AppState) -> Vec<MenuEntry> {
             action: AppAction::ToggleAlwaysOnTop,
         },
         MenuEntry::Separator,
-        MenuEntry::Item {
-            label: tr(l, "자막 영역 편집", "字幕エリアを編集", "Edit Caption Area").to_owned(),
-            checked: Some(st.editing_layout),
-            shortcut: "⌘⇧E".to_owned(),
-            submenu: Some(SubmenuKind::Layout),
-            danger: false,
-            close_after: true,
-            action: AppAction::ToggleEditLayout,
-        },
         MenuEntry::Item {
             label: tr(l, "로그인 시 자동 시작", "ログイン時に自動起動", "Launch at Login").to_owned(),
             checked: Some(autostart::is_enabled()),
@@ -947,9 +946,89 @@ fn build_sub_entries(kind: SubmenuKind, st: &AppState) -> Vec<MenuEntry> {
     let l = UiLang::resolve(&st.prefs.ui_lang);
     match kind {
         SubmenuKind::Stt => {
-            let mut v = vec![MenuEntry::Heading(
+            let mut v = vec![
+                MenuEntry::Item {
+                    label: tr(l, "번역", "翻訳", "Translation").to_owned(),
+                    checked: Some(st.prefs.translate_enabled),
+                    shortcut: format_shortcut_display(&sc.toggle_translate),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::ToggleTranslate,
+                },
+                MenuEntry::Item {
+                    label: tr(l, "녹취록 작성", "文字起こし記録", "Record Transcript").to_owned(),
+                    checked: Some(st.prefs.record_enabled),
+                    shortcut: format_shortcut_display(&sc.toggle_record),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::ToggleRecord,
+                },
+                MenuEntry::Item {
+                    label: tr(l, "자막 보이기", "字幕を表示", "Show Captions").to_owned(),
+                    checked: Some(!st.prefs.hide_subtitles),
+                    shortcut: format_shortcut_display(&sc.toggle_hide),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::ToggleHide,
+                },
+                MenuEntry::Item {
+                    label: tr(l, "자막 영역 편집", "字幕エリアを編集", "Edit Caption Area").to_owned(),
+                    checked: Some(st.editing_layout),
+                    shortcut: "⌘⇧E".to_owned(),
+                    submenu: None,
+                    danger: false,
+                    close_after: true,
+                    action: AppAction::ToggleEditLayout,
+                },
+            ];
+            if !st.monitors.is_empty() {
+                v.push(MenuEntry::Separator);
+                v.push(MenuEntry::Heading(
+                    tr(l, "자막 표시 모니터", "字幕の表示モニター", "Caption Display").to_owned(),
+                ));
+                for m in &st.monitors {
+                    v.push(MenuEntry::Item {
+                        label: m.label.clone(),
+                        checked: Some(st.prefs.selected_monitor == m.idx),
+                        shortcut: String::new(),
+                        submenu: None,
+                        danger: false,
+                        close_after: false,
+                        action: AppAction::SetMonitor(m.idx),
+                    });
+                }
+            }
+            v.push(MenuEntry::Separator);
+            v.push(MenuEntry::Heading(
+                tr(l, "번역 언어", "翻訳先言語", "Target Language").to_owned(),
+            ));
+            for code in ["auto", "ko", "ja", "en"] {
+                v.push(MenuEntry::Item {
+                    label: target_lang_label(l, code).to_owned(),
+                    checked: Some(st.prefs.target_lang == code),
+                    shortcut: String::new(),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::SetTargetLang(code.to_owned()),
+                });
+            }
+            v.push(MenuEntry::Item {
+                label: tr(l, "번역 언어 전환", "翻訳言語を切り替え", "Cycle Target Language").to_owned(),
+                checked: None,
+                shortcut: format_shortcut_display(&sc.cycle_target),
+                submenu: None,
+                danger: false,
+                close_after: false,
+                action: AppAction::CycleTarget,
+            });
+            v.push(MenuEntry::Separator);
+            v.push(MenuEntry::Heading(
                 tr(l, "입력 소스", "入力ソース", "Audio Source").to_owned(),
-            )];
+            ));
             for code in ["loopback", "both", "mic"] {
                 v.push(MenuEntry::Item {
                     label: audio_source_label(l, code).to_owned(),
@@ -1026,31 +1105,108 @@ fn build_sub_entries(kind: SubmenuKind, st: &AppState) -> Vec<MenuEntry> {
             }
             v
         }
-        SubmenuKind::Translate => {
-            let mut v = vec![MenuEntry::Heading(
-                tr(l, "번역 언어", "翻訳先言語", "Target Language").to_owned(),
-            )];
-            for code in ["auto", "ko", "ja", "en"] {
-                v.push(MenuEntry::Item {
-                    label: target_lang_label(l, code).to_owned(),
-                    checked: Some(st.prefs.target_lang == code),
+        SubmenuKind::Ocr => {
+            let ocr = &st.prefs.ocr;
+            let mut v = vec![
+                MenuEntry::Item {
+                    label: tr(l, "OCR 영역 편집", "OCR領域を編集", "Edit OCR Areas").to_owned(),
+                    checked: Some(st.editing_ocr),
+                    shortcut: format_shortcut_display(&sc.edit_ocr_capture),
+                    submenu: None,
+                    danger: false,
+                    close_after: true,
+                    action: AppAction::ToggleEditOcr,
+                },
+                MenuEntry::Item {
+                    label: tr(l, "캡쳐내용 기록", "キャプチャ内容記録", "Record OCR Captures").to_owned(),
+                    checked: Some(ocr.record_enabled),
                     shortcut: String::new(),
                     submenu: None,
                     danger: false,
                     close_after: false,
-                    action: AppAction::SetTargetLang(code.to_owned()),
+                    action: AppAction::ToggleOcrRecord,
+                },
+                MenuEntry::Item {
+                    label: tr(l, "원문 함께 표시", "原文も一緒に表示", "Show Source Text").to_owned(),
+                    checked: Some(ocr.show_source),
+                    shortcut: String::new(),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::ToggleOcrShowSource,
+                },
+                MenuEntry::Item {
+                    label: tr(l, "캡쳐 영역 테두리 표시", "キャプチャ枠を表示", "Show Capture Frame").to_owned(),
+                    checked: Some(ocr.show_capture_border),
+                    shortcut: String::new(),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::ToggleOcrCaptureBorder,
+                },
+            ];
+            if !st.monitors.is_empty() {
+                v.push(MenuEntry::Separator);
+                v.push(MenuEntry::Heading(
+                    tr(l, "캡쳐 모니터", "キャプチャモニター", "Capture Display").to_owned(),
+                ));
+                for m in &st.monitors {
+                    v.push(MenuEntry::Item {
+                        label: m.label.clone(),
+                        checked: Some(ocr.capture_monitor == m.idx),
+                        shortcut: String::new(),
+                        submenu: None,
+                        danger: false,
+                        close_after: false,
+                        action: AppAction::SetOcrCaptureMonitor(m.idx),
+                    });
+                }
+                v.push(MenuEntry::Separator);
+                v.push(MenuEntry::Heading(
+                    tr(l, "번역 표시 모니터", "翻訳表示モニター", "Translation Display").to_owned(),
+                ));
+                for m in &st.monitors {
+                    v.push(MenuEntry::Item {
+                        label: m.label.clone(),
+                        checked: Some(ocr.display_monitor == m.idx),
+                        shortcut: String::new(),
+                        submenu: None,
+                        danger: false,
+                        close_after: false,
+                        action: AppAction::SetOcrDisplayMonitor(m.idx),
+                    });
+                }
+            }
+            v.push(MenuEntry::Separator);
+            v.push(MenuEntry::Heading(
+                tr(l, "OCR 언어", "OCR言語", "OCR Language").to_owned(),
+            ));
+            for code in ["auto", "en", "ja", "ko"] {
+                v.push(MenuEntry::Item {
+                    label: stt_lang_label(l, code).to_owned(),
+                    checked: Some(ocr.ocr_lang == code),
+                    shortcut: String::new(),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::SetOcrLang(code.to_owned()),
                 });
             }
             v.push(MenuEntry::Separator);
-            v.push(MenuEntry::Item {
-                label: tr(l, "번역 언어 전환", "翻訳言語を切り替え", "Cycle Target Language").to_owned(),
-                checked: None,
-                shortcut: format_shortcut_display(&sc.cycle_target),
-                submenu: None,
-                danger: false,
-                close_after: false,
-                action: AppAction::CycleTarget,
-            });
+            v.push(MenuEntry::Heading(
+                tr(l, "OCR 번역 언어", "OCR翻訳先言語", "OCR Target Language").to_owned(),
+            ));
+            for code in ["auto", "ko", "ja", "en"] {
+                v.push(MenuEntry::Item {
+                    label: target_lang_label(l, code).to_owned(),
+                    checked: Some(ocr.target_lang == code),
+                    shortcut: String::new(),
+                    submenu: None,
+                    danger: false,
+                    close_after: false,
+                    action: AppAction::SetOcrTargetLang(code.to_owned()),
+                });
+            }
             v
         }
         SubmenuKind::Floating => {
@@ -1085,23 +1241,6 @@ fn build_sub_entries(kind: SubmenuKind, st: &AppState) -> Vec<MenuEntry> {
                         action: AppAction::SetMonitor(m.idx),
                     });
                 }
-            }
-            v
-        }
-        SubmenuKind::Layout => {
-            let mut v = vec![MenuEntry::Heading(
-                tr(l, "자막 위치 테마", "字幕配置プリセット", "Caption Position Presets").to_owned(),
-            )];
-            for pos in ["bottom", "top", "center", "left", "right"] {
-                v.push(MenuEntry::Item {
-                    label: position_preset_menu_label(l, pos).to_owned(),
-                    checked: None,
-                    shortcut: String::new(),
-                    submenu: None,
-                    danger: false,
-                    close_after: true,
-                    action: AppAction::ApplyPositionPreset(pos.to_owned()),
-                });
             }
             v
         }

@@ -15,6 +15,12 @@ pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SAMPLES: usize = 1_600; // 100ms at 16kHz
 
 pub fn list_input_devices() -> Vec<String> {
+    // Avoid querying CoreAudio input devices before Microphone permission is authorized,
+    // which prevents macOS from popping up the OS Microphone dialog before our Permissions Guide.
+    if crate::permissions::microphone_auth_status() != crate::permissions::MicAuthStatus::Authorized
+    {
+        return Vec::new();
+    }
     let host = cpal::default_host();
     let Ok(devices) = host.input_devices() else {
         return Vec::new();

@@ -6,7 +6,9 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -277,6 +279,41 @@ fn get_device_string_prop(dev_id: AudioObjectID, selector: u32) -> Option<String
     Some(ns.to_string())
 }
 
+/// macOS has no API to query System Audio Recording consent, but without it a tap delivers only
+/// digital silence. One non-zero sample therefore proves that consent was given.
+static SYSTEM_AUDIO_HEARD: AtomicBool = AtomicBool::new(false);
+static LISTEN_WANTED: AtomicBool = AtomicBool::new(false);
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+pub fn system_audio_heard() -> bool {
+    SYSTEM_AUDIO_HEARD.load(Ordering::Relaxed)
+}
+
+/// While `wanted`, keeps a tap open in the background until it hears something; the audio itself is
+/// discarded. Call it repeatedly with the current state: it stops soon after `wanted` turns false.
+pub fn listen_for_system_audio(wanted: bool) {
+    LISTEN_WANTED.store(wanted, Ordering::SeqCst);
+    if !wanted || system_audio_heard() || LISTENING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let (tx, _) = std::sync::mpsc::channel();
+        // A failed start also waits here, so it is not retried until the user comes back.
+        let tap = ProcessTapCapture::start(None, tx);
+        while LISTEN_WANTED.load(Ordering::SeqCst) && !system_audio_heard() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(tap);
+        LISTENING.store(false, Ordering::SeqCst);
+    });
+}
+
+fn note_audible(samples: &[f32]) {
+    if !system_audio_heard() && samples.iter().any(|&s| s != 0.0) {
+        SYSTEM_AUDIO_HEARD.store(true, Ordering::Relaxed);
+    }
+}
+
 struct TapCallbackCtx {
     resampler: LinearResampler,
     pending: Vec<i16>,
@@ -312,6 +349,7 @@ unsafe extern "C" fn tap_io_proc(
         let channels = (buf.m_number_channels as usize).max(1);
         let sample_count = buf.m_data_byte_size as usize / std::mem::size_of::<f32>();
         let samples = unsafe { std::slice::from_raw_parts(buf.m_data as *const f32, sample_count) };
+        note_audible(samples);
         let mono = samples.chunks(channels).map(|frame| {
             let sum: f32 = frame.iter().copied().sum();
             sum / channels as f32
@@ -332,6 +370,7 @@ unsafe extern "C" fn tap_io_proc(
         if chan_slices.is_empty() {
             return 0;
         }
+        chan_slices.iter().for_each(|s| note_audible(s));
         let ch_count = chan_slices.len() as f32;
         let mono = (0..frames).map(|i| {
             let mut sum = 0.0f32;
@@ -343,6 +382,23 @@ unsafe extern "C" fn tap_io_proc(
         push_mono_samples(mono, &mut ctx.resampler, &mut ctx.pending, &ctx.tx, CHUNK_SAMPLES);
     }
     0
+}
+
+/// One-shot probe that touches macOS CoreAudio Process Tap (`kTCCServiceAudioCapture`) and
+/// immediately releases it without keeping audio capture or STT running.
+/// - If System Audio Recording is already authorized: completes silently in ~15ms (no dialog).
+/// - If not yet authorized: triggers macOS's one-time System Audio Recording consent dialog
+///   immediately (e.g. on app startup or from the Permissions Guide) instead of waiting until
+///   the user manually enables Speech Recognition.
+pub fn probe_system_audio_capture() -> bool {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    match ProcessTapCapture::start(None, tx) {
+        Ok(cap) => {
+            drop(cap);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub struct ProcessTapCapture {
@@ -563,6 +619,43 @@ impl Drop for ProcessTapCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_sound_counts_as_system_audio_consent() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut ctx = TapCallbackCtx {
+            resampler: LinearResampler::new(48_000, TARGET_SAMPLE_RATE),
+            pending: Vec::new(),
+            tx,
+        };
+        let mut feed = |samples: &mut [f32]| {
+            let list = AudioBufferList {
+                m_number_buffers: 1,
+                m_buffers: [AudioBuffer {
+                    m_number_channels: 1,
+                    m_data_byte_size: std::mem::size_of_val(samples) as u32,
+                    m_data: samples.as_mut_ptr().cast(),
+                }],
+            };
+            unsafe {
+                tap_io_proc(
+                    0,
+                    ptr::null(),
+                    &list,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    (&mut ctx as *mut TapCallbackCtx).cast(),
+                )
+            };
+        };
+        feed(&mut [0.0; 480]);
+        assert!(!system_audio_heard());
+        let mut quiet = [0.0; 480];
+        quiet[100] = 0.0005;
+        feed(&mut quiet);
+        assert!(system_audio_heard());
+    }
 
     #[test]
     fn enumerates_loopback_devices() {

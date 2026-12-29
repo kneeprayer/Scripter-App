@@ -5,8 +5,9 @@ use objc2::{AnyThread, MainThreadMarker, msg_send};
 use objc2_app_kit::{
     NSApplication, NSColor, NSColorSpace, NSFont, NSFontWeightHeavy, NSFontWeightSemibold,
     NSImage, NSLayoutManager, NSModalResponseOK, NSOpenPanel, NSMutableParagraphStyle,
-    NSScreen, NSTextAlignment, NSTextContainer, NSTextStorage, NSAppearanceNameDarkAqua,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName,
+    NSPasteboard, NSPasteboardTypeString, NSScreen, NSTextAlignment, NSTextContainer,
+    NSTextStorage, NSAppearanceNameDarkAqua, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSParagraphStyleAttributeName,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSAttributedString, NSData, NSDictionary, NSString};
@@ -89,7 +90,21 @@ pub fn enumerate_monitors(mtm: MainThreadMarker, lang: UiLang) -> Vec<MonitorInf
                 f.size.height as i32
             )
         };
-        out.push(MonitorInfo { idx: i, label });
+        let key = NSString::from_str("NSScreenNumber");
+        let display_id: u32 = unsafe {
+            let desc = s.deviceDescription();
+            let val: Option<Retained<objc2::runtime::AnyObject>> =
+                msg_send![&*desc, objectForKey: &*key];
+            match val {
+                Some(num) => msg_send![&*num, unsignedIntValue],
+                None => 0,
+            }
+        };
+        out.push(MonitorInfo {
+            idx: i,
+            display_id,
+            label,
+        });
     }
     out
 }
@@ -160,6 +175,118 @@ pub fn count_wrapped_lines(text: &str, font: &NSFont, max_width: f64) -> usize {
     }
 }
 
+/// Truncates `text` to at most `max_lines` wrapped visual lines inside `max_width` with `font`,
+/// appending `…` when clipped. Handles Korean, Japanese, English, and explicit newlines accurately.
+pub fn truncate_to_max_lines(
+    text: &str,
+    font: &NSFont,
+    max_width: f64,
+    max_lines: usize,
+) -> String {
+    if text.trim().is_empty() || max_width <= 8.0 || max_lines == 0 {
+        return text.to_owned();
+    }
+    unsafe {
+        let paragraph = NSMutableParagraphStyle::new();
+        paragraph.setAlignment(NSTextAlignment::Center);
+
+        let keys: [&NSString; 2] = [NSFontAttributeName, NSParagraphStyleAttributeName];
+        let vals: [&objc2::runtime::AnyObject; 2] = [
+            &*(font as *const NSFont as *const objc2::runtime::AnyObject),
+            &*(&*paragraph as *const NSMutableParagraphStyle as *const objc2::runtime::AnyObject),
+        ];
+        let attrs = NSDictionary::from_slices(&keys, &vals);
+        let ns_str = NSString::from_str(text);
+        let attr_str = NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &ns_str,
+            Some(&attrs),
+        );
+
+        let storage = NSTextStorage::new();
+        storage.setAttributedString(&attr_str);
+        let manager = NSLayoutManager::new();
+        let container = NSTextContainer::initWithSize(
+            NSTextContainer::alloc(),
+            CGSize::new(max_width, 10_000.0),
+        );
+        container.setLineFragmentPadding(0.0);
+        manager.addTextContainer(&container);
+        storage.addLayoutManager(&manager);
+
+        let glyph_count = manager.numberOfGlyphs();
+        if glyph_count == 0 {
+            return text.to_owned();
+        }
+        let mut lines = 0usize;
+        let mut idx = 0usize;
+        let mut last_end_glyph = glyph_count;
+        while idx < glyph_count {
+            let mut range = objc2_foundation::NSRange::new(0, 0);
+            let _: CGRect = msg_send![
+                &manager,
+                lineFragmentRectForGlyphAtIndex: idx,
+                effectiveRange: &mut range as *mut objc2_foundation::NSRange
+            ];
+            lines += 1;
+            if range.length == 0 {
+                break;
+            }
+            idx = range.location + range.length;
+            if lines == max_lines {
+                last_end_glyph = idx;
+                break;
+            }
+        }
+        if last_end_glyph >= glyph_count {
+            return text.to_owned();
+        }
+        let glyph_range = objc2_foundation::NSRange::new(0, last_end_glyph);
+        let char_range: objc2_foundation::NSRange = msg_send![
+            &manager,
+            characterRangeForGlyphRange: glyph_range,
+            actualGlyphRange: std::ptr::null_mut::<objc2_foundation::NSRange>()
+        ];
+        let sub: Retained<NSString> = msg_send![&*ns_str, substringWithRange: char_range];
+        let trimmed = sub.to_string().trim_end().to_owned();
+        if trimmed.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{trimmed}…")
+        }
+    }
+}
+
+/// Shrinks the font (to 55%, at least 11pt) before cutting text off with `…`. The text never gets
+/// taller than `max_lines` lines of the original size or than `height`.
+pub fn fit_text(
+    text: &str,
+    font_name: &str,
+    size: f64,
+    width: f64,
+    height: f64,
+    max_lines: usize,
+) -> (Retained<NSFont>, String) {
+    let line_height = |font: &NSFont| -> f64 {
+        let manager = NSLayoutManager::new();
+        let h: f64 = unsafe { msg_send![&manager, defaultLineHeightForFont: font] };
+        h.max(1.0)
+    };
+    let smallest = (size * 0.55).max(11.0).min(size);
+    let mut current = size;
+    let mut font = ns_font(font_name, current);
+    let budget = height.min(max_lines as f64 * line_height(&font)) + 0.5;
+    loop {
+        let fitting = ((budget / line_height(&font)) as usize).max(1);
+        if current <= smallest || count_wrapped_lines(text, &font, width) <= fitting {
+            let fitted = truncate_to_max_lines(text, &font, width, fitting);
+            return (font, fitted);
+        }
+        current = (current - 1.0).max(smallest);
+        font = ns_font(font_name, current);
+    }
+}
+
 /// Builds an NSAttributedString with font, color, and alignment for crisp CoreText drawing.
 pub fn make_attributed_string(
     text: &str,
@@ -190,6 +317,14 @@ pub fn make_attributed_string(
     }
 }
 
+/// Native macOS clipboard copy via `NSPasteboard::generalPasteboard`.
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns_str = NSString::from_str(text);
+    unsafe { pb.setString_forType(&ns_str, NSPasteboardTypeString) }
+}
+
 /// Native macOS `NSOpenPanel` directory picker (100% pure Rust/AppKit, no `osascript`).
 pub fn pick_folder_native(mtm: MainThreadMarker, lang: UiLang) -> Option<String> {
     let panel = NSOpenPanel::openPanel(mtm);
@@ -201,9 +336,9 @@ pub fn pick_folder_native(mtm: MainThreadMarker, lang: UiLang) -> Option<String>
     panel.setPrompt(Some(&prompt));
     let msg = NSString::from_str(tr(
         lang,
-        "녹취록을 저장할 폴더를 선택하세요",
-        "文字起こしを保存するフォルダを選択してください",
-        "Choose a folder to save transcripts",
+        "기록을 저장할 폴더를 선택하세요",
+        "記録を保存するフォルダを選択してください",
+        "Choose a folder to save recordings",
     ));
     panel.setMessage(Some(&msg));
 
@@ -215,5 +350,25 @@ pub fn pick_folder_native(mtm: MainThreadMarker, lang: UiLang) -> Option<String>
             .map(|s| s.to_string())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_shrinks_to_show_more_before_it_is_cut() {
+        let list = |n: usize| (0..n).map(|i| format!("item {i}")).collect::<Vec<_>>().join("\n");
+        let fit = |n: usize| fit_text(&list(n), "system", 20.0, 600.0, 200.0, 8);
+
+        let (font, text) = fit(5);
+        assert_eq!((font.pointSize(), text), (20.0, list(5)));
+        let (font, text) = fit(12);
+        assert!(font.pointSize() < 20.0 && font.pointSize() >= 11.0);
+        assert_eq!(text, list(12));
+        let (font, text) = fit(60);
+        assert_eq!(font.pointSize(), 11.0);
+        assert!(text.ends_with('…') && text.lines().count() > 8);
     }
 }
